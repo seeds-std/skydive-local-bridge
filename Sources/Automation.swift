@@ -66,6 +66,13 @@ struct Automation<D: Controls> {
                 ticket = prior ?? Ticket(id: key, base: base)
                 let request = try ticket.wrap(input)
                 if let prior, prior.base != base || prior.hash != ticket.hash { throw Failure.duplicate_id }
+#if EDIT_PROBE
+                guard let prior, prior.id == key, prior.stage == .withheld, prior.submission == nil,
+                      args == ["run",key], let mac = desktop as? Mac else { throw Failure.unknown_id }
+                let empty = try launcher(desktop,pid: pid,filled: true,waiting: true)
+                guard let original = empty as? Launcher<Mac.Item> else { throw Failure.wrong_target }
+                try verifyAndEdit(mac, original, request, prior)
+#else
                 let empty = try launcher(desktop,pid: pid,filled: false)
                 try validateField(desktop,empty,"")
                 guard desktop.focus(empty.target.field) else { throw Failure.editor_disabled }
@@ -76,6 +83,7 @@ struct Automation<D: Controls> {
                 try journal.save(ticket, reserve: false)
                 try validateField(desktop,empty,"")
                 guard desktop.insert(empty.target.field, request) else { throw Failure.write_uncertain }
+#endif
                 let filled = try waitForSend(empty,request: request)
                 ticket.stage = .armed
                 try journal.save(ticket, reserve: true)
@@ -85,6 +93,10 @@ struct Automation<D: Controls> {
                           desktop.flag(filled.target.field,kAXFocusedAttribute) == true
                     else { throw Failure.target_changed }
                     try validateField(desktop,filled,request)
+#if EDIT_PROBE
+                    guard let final = filled as? Launcher<Mac.Item> else { throw Failure.target_changed }
+                    try verifyAndEdit(mac,final,request,prior,checkOnly:true)
+#endif
                 } catch {
                     ticket.stage = .withheld
                     try journal.save(ticket, reserve: false)
@@ -132,6 +144,9 @@ struct Automation<D: Controls> {
                 pause()
             }
         } catch {
+#if EDIT_PROBE
+            if let stop = error as? ProbeStop { return report(stop.rawValue,5) }
+#endif
             let failure = error as? Failure ?? .ticket_error
             return report(failure.rawValue,failure.exitCode)
         }
