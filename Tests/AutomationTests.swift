@@ -49,22 +49,22 @@ private final class Fixture {
     }
 
     @discardableResult
-    func expect(_ command: String, _ code: String, _ presses: Int, key: String? = nil,
+    func expect(_ command: String, _ code: String, _ presses: Int, key: String? = nil, option: String? = nil,
                 line: UInt = #line) -> Report {
         var a = Automation(desktop: ui, store: { try Store(self.url) },
                            openJournal: { try Journal(directory: self.journal) })
         a.now = { self.time }
         a.pause = { self.time += 5; self.onWait?() }
-        let (report,rc) = a.handle([command,key ?? id],read: {
-            precondition(["run","send"].contains(command))
+        let (report,rc) = a.handle([command] + (option.map { [$0] } ?? []) + [key ?? id],read: {
+            precondition(["run","send","return-check"].contains(command))
             return Data(self.input.utf8)
-        }, lock: { precondition(["run","send"].contains(command)) })
+        }, lock: { precondition(["run","send","return-check"].contains(command)) })
         precondition(report.code == code && report.id == (key ?? id) && ui.presses == presses,
                      "line \(line) expected \(code), got \(report.code), presses \(ui.presses)")
         precondition(!report.retry && report.ok == (rc == 0))
         if code == "result" {
             precondition(report.text == "PICO-383" && report.completed == true && report.accepted == true
-                         && report.sendAttempted == (presses == 1) && report.source == "skydive_task_title")
+                         && report.sendAttempted == (presses + ui.returns == 1) && report.source == "skydive_task_title")
         } else {
             precondition(report.text == nil)
         }
@@ -73,6 +73,45 @@ private final class Fixture {
 }
 
 func testAutomation() throws {
+    do {
+        let f = try Fixture()
+        f.ui.afterWrite = { $0.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
+        f.expect("run","unknown_id",0,option:"--return-existing")
+        f.expect("run","send_unavailable",0)
+        f.ui.returnGuard = { _ in throw ReturnBlocked(reasons:[.input_method,.keyboard_focus,.empty_system_panel]) }
+        let stopped = f.expect("return-check","input_method",0)
+        precondition(stopped.blockers == ["input_method","keyboard_focus","empty_system_panel"])
+        f.ui.returnGuard = nil
+        f.expect("return-check","return_ready",0)
+        precondition(f.ui.returns == 0 && f.ui.writes == 1)
+        f.expect("run","result",0,option:"--return-existing")
+        f.expect("result","result",0)
+        f.expect("send","duplicate_id",0,option:"--return")
+        precondition(f.ui.returns == 1 && f.ui.writes == 1)
+    }
+    do {
+        let f = try Fixture()
+        f.ui.afterWrite = { $0.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
+        f.ui.send = nil
+        f.expect("run","timeout",0,option:"--return")
+        f.expect("run","duplicate_id",0,option:"--return-existing")
+        f.expect("run","duplicate_id",0)
+        precondition(f.ui.returns == 1 && f.ui.writes == 1)
+    }
+    for reason in [Failure.keyboard_focus,.input_method,.user_active,.caret_not_at_end,
+                   .competing_window,.process_changed] {
+        let f = try Fixture()
+        f.ui.afterWrite = { $0.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
+        f.ui.returnGuard = { if $0 == 3 { throw reason } }
+        f.expect("run",reason.rawValue,0,option:"--return")
+        f.expect("result","withheld",0)
+        precondition(f.ui.returns == 0 && f.ui.returnChecks == 3)
+    }
+    do {
+        let f = try Fixture()
+        f.expect("run","send_unavailable",0,option:"--return")
+        precondition(f.ui.returns == 0)
+    }
     do {
         let f = try Fixture()
         f.expect("run","result",1)

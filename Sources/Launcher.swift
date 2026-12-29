@@ -9,6 +9,7 @@ protocol Controls: Desktop {
     func insert(_ field: Item, _ value: String) -> Bool
     func visible(_ pid: pid_t) -> Bool
     func press(_ button: Item) -> Bool
+    func prepareReturn(_ ui: Launcher<Item>, request: String, before: Date) throws -> () -> Void
     func settle()
 }
 

@@ -10,6 +10,9 @@ enum Failure: String, Error {
     case launcher_windows, launcher_role, launcher_title, launcher_hierarchy, launcher_group
     case launcher_scroll, launcher_editor, editor_window, editor_description, editor_placeholder, editor_disabled
     case launcher_unknown, launcher_layout, launcher_progress, launcher_unreadable, launcher_other_input
+    case keyboard_focus, input_method, user_active, caret_not_at_end, competing_window, process_changed
+    case other_dialog, modal_window, unknown_window, other_controls
+    case empty_system_panel, system_panel_with_controls, system_panel_unknown
 
     var exitCode: Int32 {
         switch self {
@@ -38,6 +41,7 @@ struct Report: Encodable {
     var completed: Bool?
     var source: String?
     var pendingID: String?
+    var blockers: [String]?
 
     static func error(_ reason: Failure) -> Report {
         Report(ok: false, code: reason.rawValue)

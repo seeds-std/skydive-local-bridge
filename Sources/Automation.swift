@@ -41,10 +41,13 @@ struct Automation<D: Controls> {
                 return (Report(ok: true, code: "store_idle"),0)
             }
             guard let mode = args.first else { throw Failure.usage }
-            let submit = mode == "run" || mode == "send"
+            let preflight = mode == "return-check" && args.count == 2
+            let submit = mode == "run" || mode == "send" || preflight
+            let existing = preflight || (args.count == 3 && args[1] == "--return-existing")
+            let useReturn = preflight || (submit && args.count == 3 && (existing || args[1] == "--return"))
             guard submit || mode == "result" || mode == "wait",
-                  args.count == 2 || (submit && args.count == 1),
-                  let uuid = args.count == 2 ? UUID(uuidString: args[1]) : UUID()
+                  args.count == 2 || (submit && args.count == 1) || useReturn,
+                  let uuid = args.count > 1 ? UUID(uuidString: args[args.count - 1]) : UUID()
             else { throw Failure.usage }
             let key = uuid.uuidString
             id = key
@@ -66,44 +69,71 @@ struct Automation<D: Controls> {
                 ticket = prior ?? Ticket(id: key, base: base)
                 let request = try ticket.wrap(input)
                 if let prior, prior.base != base || prior.hash != ticket.hash { throw Failure.duplicate_id }
+                let initial: Launcher<D.Item>
 #if EDIT_PROBE
-                guard let prior, prior.id == key, prior.stage == .withheld, prior.submission == nil,
+                guard let probeTicket = prior, probeTicket.id == key, probeTicket.stage == .withheld, probeTicket.submission == nil,
                       args == ["run",key], let mac = desktop as? Mac else { throw Failure.unknown_id }
-                let empty = try launcher(desktop,pid: pid,filled: true,waiting: true)
-                guard let original = empty as? Launcher<Mac.Item> else { throw Failure.wrong_target }
-                try verifyAndEdit(mac, original, request, prior)
+                initial = try launcher(desktop,pid: pid,filled: true,waiting: true)
+                guard let original = initial as? Launcher<Mac.Item> else { throw Failure.wrong_target }
+                try verifyAndEdit(mac, original, request, probeTicket)
 #else
-                let empty = try launcher(desktop,pid: pid,filled: false)
-                try validateField(desktop,empty,"")
-                guard desktop.focus(empty.target.field) else { throw Failure.editor_disabled }
-                guard try store().baseline() == base,
-                      try launcher(desktop,pid: pid,filled: false) == empty,
-                      desktop.flag(empty.target.field,kAXFocusedAttribute) == true else { throw Failure.target_changed }
-                ticket.stage = .withheld
-                try journal.save(ticket, reserve: false)
-                try validateField(desktop,empty,"")
-                guard desktop.insert(empty.target.field, request) else { throw Failure.write_uncertain }
+                if existing {
+                    guard let prior, prior.id == key, prior.submission == nil else { throw Failure.unknown_id }
+                    initial = try launcher(desktop,pid: pid,filled: false)
+                    try validateField(desktop,initial,request)
+                } else {
+                    initial = try launcher(desktop,pid: pid,filled: false)
+                    try validateField(desktop,initial,"")
+                    if useReturn {
+                        _ = try desktop.prepareReturn(initial,request:"",before:Date())
+                    } else if !desktop.focus(initial.target.field) { throw Failure.editor_disabled }
+                    guard try store().baseline() == base,
+                          try launcher(desktop,pid: pid,filled: false) == initial,
+                          desktop.flag(initial.target.field,kAXFocusedAttribute) == true else { throw Failure.target_changed }
+                    ticket.stage = .withheld
+                    try journal.save(ticket, reserve: false)
+                    try validateField(desktop,initial,"")
+                    guard desktop.insert(initial.target.field, request) else { throw Failure.write_uncertain }
+                    if useReturn { desktop.settle() }
+                }
 #endif
-                let filled = try waitForSend(empty,request: request)
+                let filled: Launcher<D.Item>
+                let receipt = try journal.receiptDate()
+                if useReturn {
+                    filled = try launcher(desktop,pid:pid,filled:false)
+                    guard filled == initial else { throw Failure.target_changed }
+                    try validateField(desktop,filled,request)
+                    _ = try desktop.prepareReturn(filled, request:request, before:receipt)
+                    if preflight { return report("return_ready",0) }
+                } else {
+                    filled = try waitForSend(initial,request: request)
+                }
+                let action: () -> Bool
                 ticket.stage = .armed
                 try journal.save(ticket, reserve: true)
                 do {
-                    guard try store().baseline() == base,
-                          try launcher(desktop,pid: pid,filled: true) == filled,
+                    guard try store().baseline(excluding:key) == base,
+                          try launcher(desktop,pid: pid,filled: !useReturn) == filled,
                           desktop.flag(filled.target.field,kAXFocusedAttribute) == true
                     else { throw Failure.target_changed }
                     try validateField(desktop,filled,request)
 #if EDIT_PROBE
                     guard let final = filled as? Launcher<Mac.Item> else { throw Failure.target_changed }
-                    try verifyAndEdit(mac,final,request,prior,checkOnly:true)
+                    try verifyAndEdit(mac,final,request,probeTicket,checkOnly:true)
 #endif
+                    if useReturn {
+                        let post = try desktop.prepareReturn(filled,request:request,before:receipt)
+                        action = { post(); return true }
+                    } else {
+                        action = { desktop.press(filled.button) }
+                    }
                 } catch {
                     ticket.stage = .withheld
                     try journal.save(ticket, reserve: false)
                     throw error
                 }
-                // Exactly one AXPress. Even an AX error can mean the action took effect.
-                let acknowledged = desktop.press(filled.button)
+                // Exactly one selected dispatch. Never fall back after attempting it.
+                let acknowledged = action()
                 attempted = true
                 ticket.stage = .attempted
                 try journal.save(ticket, reserve: false)
@@ -144,6 +174,11 @@ struct Automation<D: Controls> {
                 pause()
             }
         } catch {
+            if let block = error as? ReturnBlocked, let first = block.reasons.first {
+                var stopped = report(first.rawValue,first.exitCode)
+                stopped.0.blockers = block.reasons.map { $0.rawValue }
+                return stopped
+            }
 #if EDIT_PROBE
             if let stop = error as? ProbeStop { return report(stop.rawValue,5) }
 #endif

@@ -27,6 +27,17 @@ final class Fake: Controls {
     var send: ((String) -> Void)?
     var presses = 0
     var pressOK = true
+    var returnChecks = 0, returns = 0
+    var returnGuard: ((Int) throws -> Void)?
+    func prepareReturn(_ ui: Launcher<Int>, request: String, before: Date) throws -> () -> Void {
+        returnChecks += 1
+        try returnGuard?(returnChecks)
+        return {
+            precondition(ui.target.pid == 42 && ui.target.field == 5 && self.returns == 0)
+            self.returns += 1
+            self.send?(request)
+        }
+    }
     var tree = [1:[2], 2:[3], 3:[4,7,8], 4:[5]]
     init() {
         links[7] = [kAXWindowAttribute: 2,kAXParentAttribute: 3]

@@ -57,6 +57,11 @@ final class Journal {
     private let url: URL
     private let fd: Int32
     var pending: String? { entries.pending }
+    func receiptDate() throws -> Date {
+        guard let date = try url.resourceValues(forKeys: [.creationDateKey]).creationDate
+        else { throw Failure.ticket_error }
+        return date
+    }
 
     init(directory: URL) throws {
         let path = directory.path
