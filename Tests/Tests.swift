@@ -35,7 +35,13 @@ final class Fake: Controls {
     var actionMap: [Int:[String]] = [:]
     var facts: [Int:[String:AXFact]] = [:]
     var setters: [Int:[String:AXFact]] = [:]
-    func systemFocus() -> Int? { keyboard }
+    var focusReads = 0
+    var focusSequence: [FocusRead<Int>] = []
+    func readFocus() -> FocusRead<Int> {
+        focusReads += 1
+        if !focusSequence.isEmpty { return focusSequence.removeFirst() }
+        return keyboard.map(FocusRead.focused) ?? .unavailable
+    }
     func actions(_ item: Int) -> [String]? { actionMap[item] }
     func fact(_ item: Int, _ name: String) -> AXFact { facts[item]?[name] ?? .unsupported }
     func settableFact(_ item: Int, _ name: String) -> AXFact { setters[item]?[name] ?? .unsupported }

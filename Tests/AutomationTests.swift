@@ -396,8 +396,73 @@ func testAutomation() throws {
     }
     try testContinuityAndState()
     try testAuxiliaryPanel()
+    try testInitialFocus()
     try testRelease()
     print("PASS: automatic submissions and rechecks with synthetic controls and SQLite")
+}
+
+private func testInitialFocus() throws {
+    let hosting = AXFact.subrole("AXHostingView" as CFString)
+    precondition(hosting == .hostingView)
+    func observed() -> Fake {
+        let d = Fake()
+        d.installPanel()
+        d.facts[91]?[kAXSubroleAttribute] = hosting
+        return d
+    }
+    func check(_ d: Fake, _ reads: Int, _ error: Failure? = nil,
+               change: (Fake,inout Double) -> Void = { _,_ in }) throws {
+        var clock = 0.0
+        do {
+            let ui = try initialLauncher(d,process:d.processStamp(42),requireKeyboard:true,now:{ clock },
+                                         pause:{ clock += 0.05; change(d,&clock) })
+            precondition(error == nil && ui.panel?.groupSubrole == hosting)
+        } catch let actual as Failure { precondition(actual == error) }
+        precondition(d.focusReads == reads && d.writes == 0 && d.returns == 0 && d.presses == 0)
+    }
+    try check(observed(),2)
+    for invalid in [AXFact.subrole("AXHostingView2" as CFString),.subrole(" AXHostingView" as CFString),
+                    .subrole("axhostingview" as CFString),.subrole("AXUnknown" as CFString),
+                    .subrole(NSNumber(value:1)),.failed] {
+        let d = observed()
+        d.facts[91]?[kAXSubroleAttribute] = invalid
+        try check(d,0,.system_panel_unknown)
+    }
+    for change in 0...2 {
+        let d = observed()
+        if change == 0 { d.tree[91] = [92] }
+        if change == 1 { d.setters[91]?[kAXValueAttribute] = .flag(true) }
+        if change == 2 { d.actionMap[91] = [kAXPressAction] }
+        try check(d,0,.system_panel_unknown)
+    }
+    let ok = FocusRead<Int>.focused(5)
+    for sequence in [[FocusRead<Int>.focused(91)],[.unavailable],[ok,.cannotComplete],
+                     [.cannotComplete,.cannotComplete],[.cannotComplete,.unavailable],
+                     [.cannotComplete,.focused(91)],[.cannotComplete,ok,.cannotComplete],
+                     [.cannotComplete,ok,.focused(91)]] {
+        let d = observed()
+        d.focusSequence = sequence
+        try check(d,sequence.count,.keyboard_focus)
+    }
+    try check(observed(),1,.user_active) { d,_ in d.inputFailures = [.user_active] }
+    try check(observed(),1,.target_changed) { _,clock in clock = 0.76 }
+    try check(observed(),1,.process_changed) { d,_ in d.launched.addTimeInterval(1) }
+    try check(observed(),1,.target_changed) { d,_ in d.facts[91]?[kAXSubroleAttribute] = .unsupported }
+    try check(observed(),1,.keyboard_focus) { d,_ in d.links[1]?[kAXFocusedUIElementAttribute] = 91 }
+    for phase in [0,2,4] {
+        let f = try Fixture()
+        f.ui.installPanel()
+        f.ui.facts[91]?[kAXSubroleAttribute] = hosting
+        f.ui.focusSequence = [.cannotComplete,ok,ok]
+        f.ui.afterWrite = { $0.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
+        f.ui.returnGuard = { [unowned f] i in
+            if i == phase { f.ui.focusSequence = [.cannotComplete,ok,ok] }
+        }
+        f.expect("run",phase == 0 ? "result" : "keyboard_focus",0,option:"--return")
+        precondition(f.ui.returns == (phase == 0 ? 1 : 0) && f.ui.writes == (phase == 2 ? 0 : 1))
+        if phase != 0 { precondition(f.ui.focusSequence.count == 2) }
+    }
+    print("PASS: AXHostingView and first-read-only focus stabilization")
 }
 
 private func testAuxiliaryPanel() throws {

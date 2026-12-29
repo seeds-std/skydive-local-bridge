@@ -122,16 +122,15 @@ struct Automation<D: Controls> {
 #if EDIT_PROBE
                 guard let probeTicket = prior, probeTicket.id == key, probeTicket.stage == .withheld, probeTicket.submission == nil,
                       args == ["run",key], let mac = desktop as? Mac else { throw Failure.unknown_id }
-                initial = try launcher(desktop,pid: pid,filled: true,waiting: true)
+                initial = try initialLauncher(desktop,process:process,requireKeyboard:true,filled:true,waiting:true)
                 guard let original = initial as? Launcher<Mac.Item> else { throw Failure.wrong_target }
                 try verifyAndEdit(mac, original, request, probeTicket)
 #else
+                initial = try initialLauncher(desktop,process:process,requireKeyboard:useReturn)
                 if existing {
                     guard let prior, prior.id == key, prior.submission == nil else { throw Failure.unknown_id }
-                    initial = try launcher(desktop,pid: pid,filled: false)
                     try validateField(desktop,initial,request)
                 } else {
-                    initial = try launcher(desktop,pid: pid,filled: false)
                     try validateField(desktop,initial,"")
                     try verify(process)
                     if useReturn {

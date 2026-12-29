@@ -3,7 +3,17 @@ import ApplicationServices
 
 // Absence of an optional AX relation is different from a failed read.
 enum AXFact: Equatable {
-    case flag(Bool), unsupported, noValue, present, otherTitle, failed
+    case flag(Bool), unsupported, noValue, present, otherTitle, hostingView, failed
+
+    static func subrole(_ value: CFTypeRef) -> AXFact {
+        guard CFGetTypeID(value) == CFStringGetTypeID(), let text = value as? String,
+              text.utf8.elementsEqual("AXHostingView".utf8) else { return .present }
+        return .hostingView
+    }
+}
+
+enum FocusRead<Item> {
+    case focused(Item), cannotComplete, unavailable
 }
 
 protocol Controls: Desktop {
@@ -15,7 +25,7 @@ protocol Controls: Desktop {
     func visible(_ pid: pid_t) -> Bool
     func press(_ button: Item) -> Bool
     func processStamp(_ pid: pid_t) throws -> ProcessStamp
-    func systemFocus() -> Item?
+    func readFocus() -> FocusRead<Item>
     func inputBlockers() -> [Failure]
     func actions(_ item: Item) -> [String]?
     func fact(_ item: Item, _ name: String) -> AXFact
@@ -24,9 +34,22 @@ protocol Controls: Desktop {
     func settle()
 }
 
-extension Mac: Controls {
+extension Controls {
     func systemFocus() -> Item? {
-        element(AXUIElementCreateSystemWide(),kAXFocusedUIElementAttribute)
+        guard case let .focused(item) = readFocus() else { return nil }
+        return item
+    }
+}
+
+extension Mac: Controls {
+    func readFocus() -> FocusRead<Item> {
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(),
+                                                  kAXFocusedUIElementAttribute as CFString,&value)
+        if status == .cannotComplete { return .cannotComplete }
+        guard status == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID()
+        else { return .unavailable }
+        return .focused(value as! AXUIElement)
     }
 
     func actions(_ item: Item) -> [String]? {
@@ -42,6 +65,7 @@ extension Mac: Controls {
         case .noValue: return .noValue
         case .success:
             guard let value else { return .failed }
+            if name == kAXSubroleAttribute { return .subrole(value) }
             if CFGetTypeID(value) == CFBooleanGetTypeID(), let flag = value as? Bool { return .flag(flag) }
             if name == kAXTitleAttribute, let title = value as? String, title != "Skydive Launcher" {
                 return .otherTitle
@@ -121,6 +145,7 @@ extension Mac: Controls {
 
 struct AuxiliaryPanel<Item: Equatable>: Equatable {
     let window, group: Item
+    let groupSubrole: AXFact
 }
 
 struct Launcher<Item: Equatable>: Equatable {
@@ -148,8 +173,9 @@ private func auxiliary<D: Controls>(_ d: D, _ app: D.Item, _ pid: pid_t,
           let children = d.children(window,kAXChildrenAttribute), children.count == 1,
           let group = children.first, group != window, d.owns(pid,group),
           d.element(group,kAXParentAttribute) == window, d.element(group,kAXWindowAttribute) == window,
-          d.text(group,kAXRoleAttribute) == kAXGroupRole,
-          absent.contains(d.fact(group,kAXSubroleAttribute)),
+          d.text(group,kAXRoleAttribute) == kAXGroupRole else { throw Failure.system_panel_unknown }
+    let subrole = d.fact(group,kAXSubroleAttribute)
+    guard (absent + [.hostingView]).contains(subrole),
           inactive.contains(d.fact(group,kAXModalAttribute)),
           inactive.contains(d.fact(group,kAXMainAttribute)),
           d.children(group,kAXChildrenAttribute) == [], d.actions(group) == [],
@@ -170,21 +196,69 @@ private func auxiliary<D: Controls>(_ d: D, _ app: D.Item, _ pid: pid_t,
             guard absent.contains(d.fact(node,name)) else { throw Failure.system_panel_with_controls }
         }
     }
-    return AuxiliaryPanel(window:window,group:group)
+    return AuxiliaryPanel(window:window,group:group,groupSubrole:subrole)
 }
 
-func verifyKeyboard<D: Controls>(_ d: D, _ ui: Launcher<D.Item>) throws {
+private func verifyAppFocus<D: Controls>(_ d: D, _ ui: Launcher<D.Item>) throws {
     let target = ui.target
     let app = d.application(target.pid)
     guard d.frontmost(target.pid), d.element(app,kAXFocusedWindowAttribute) == target.window,
           d.element(app,kAXFocusedUIElementAttribute) == target.field,
-          d.flag(target.field,kAXFocusedAttribute) == true, d.systemFocus() == target.field
+          d.flag(target.field,kAXFocusedAttribute) == true
     else { throw Failure.keyboard_focus }
+}
+
+func verifyKeyboard<D: Controls>(_ d: D, _ ui: Launcher<D.Item>) throws {
+    try verifyAppFocus(d,ui)
+    guard d.systemFocus() == ui.target.field else { throw Failure.keyboard_focus }
+}
+
+// Called once before any mutation. Only the first system-wide read can be
+// inconclusive due to AX messaging. Every later observation must be an exact hit.
+func initialLauncher<D: Controls>(_ d: D, process: ProcessStamp, requireKeyboard: Bool,
+                                  filled: Bool = false, waiting: Bool = false,
+                                  now: () -> Double = { ProcessInfo.processInfo.systemUptime },
+                                  pause: () -> Void = { Thread.sleep(forTimeInterval:0.05) }) throws -> Launcher<D.Item> {
+    let ui = try inspectLauncher(d,pid:process.pid,filled:filled,waiting:waiting)
+    guard requireKeyboard || ui.panel != nil else { return ui }
+    let deadline = now() + 0.75
+    var hits = 0
+    for index in 0..<3 {
+        if index > 0 {
+            pause()
+            guard now() <= deadline,
+                  try inspectLauncher(d,pid:process.pid,filled:filled,waiting:waiting) == ui
+            else { throw Failure.target_changed }
+        }
+        guard try d.processStamp(process.pid) == process else { throw Failure.process_changed }
+        try verifyAppFocus(d,ui)
+        guard !d.inputBlockers().contains(.user_active) else { throw Failure.user_active }
+        switch d.readFocus() {
+        case .focused(let item) where item == ui.target.field: hits += 1
+        case .cannotComplete where index == 0: break
+        default: throw Failure.keyboard_focus
+        }
+        guard now() <= deadline else { throw Failure.keyboard_focus }
+        if hits == 2 {
+            try verifyAppFocus(d,ui)
+            guard !d.inputBlockers().contains(.user_active) else { throw Failure.user_active }
+            guard try d.processStamp(process.pid) == process, now() <= deadline else { throw Failure.target_changed }
+            return ui
+        }
+    }
+    throw Failure.keyboard_focus
+}
+
+// All checks after the initial observation are single-shot, even for -25204.
+func launcher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, waiting: Bool = false) throws -> Launcher<D.Item> {
+    let ui = try inspectLauncher(d,pid:pid,filled:filled,waiting:waiting)
+    if ui.panel != nil { try verifyKeyboard(d,ui) }
+    return ui
 }
 
 // AXValue and AXPress address these objects directly, independent of keyboard focus.
 // Accept only the single known launcher hierarchy. No global search, activation or keystrokes.
-func launcher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, waiting: Bool = false) throws -> Launcher<D.Item> {
+private func inspectLauncher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, waiting: Bool) throws -> Launcher<D.Item> {
     guard d.trusted else { throw Failure.no_accessibility }
     guard try d.signedPID() == pid, d.visible(pid) else { throw Failure.target_changed }
     let app = d.application(pid)
@@ -316,7 +390,6 @@ func launcher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, waiting: Bool = fal
     let panel = try windows.first(where: { $0 != w }).map { try auxiliary(d,app,pid,$0) }
     let ui = Launcher(target: Target(pid: pid,window: w,field: field), group: group,
                       button: button, sendEnabled: sendEnabled,panel:panel,hierarchy:hierarchy)
-    if panel != nil { try verifyKeyboard(d,ui) }
     return ui
 }
 
