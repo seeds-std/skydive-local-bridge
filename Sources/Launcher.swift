@@ -1,6 +1,11 @@
 import AppKit
 import ApplicationServices
 
+// Absence of an optional AX relation is different from a failed read.
+enum AXFact: Equatable {
+    case flag(Bool), unsupported, noValue, present, otherTitle, failed
+}
+
 protocol Controls: Desktop {
     func children(_ item: Item, _ name: String) -> [Item]?
     func editorEnabled(_ item: Item) -> Bool
@@ -10,11 +15,51 @@ protocol Controls: Desktop {
     func visible(_ pid: pid_t) -> Bool
     func press(_ button: Item) -> Bool
     func processStamp(_ pid: pid_t) throws -> ProcessStamp
+    func systemFocus() -> Item?
+    func inputBlockers() -> [Failure]
+    func actions(_ item: Item) -> [String]?
+    func fact(_ item: Item, _ name: String) -> AXFact
+    func settableFact(_ item: Item, _ name: String) -> AXFact
     func prepareReturn(_ ui: Launcher<Item>, request: String, process: ProcessStamp) throws -> () -> Void
     func settle()
 }
 
 extension Mac: Controls {
+    func systemFocus() -> Item? {
+        element(AXUIElementCreateSystemWide(),kAXFocusedUIElementAttribute)
+    }
+
+    func actions(_ item: Item) -> [String]? {
+        var list: CFArray?
+        guard AXUIElementCopyActionNames(item,&list) == .success else { return nil }
+        return list as? [String]
+    }
+
+    func fact(_ item: Item, _ name: String) -> AXFact {
+        var value: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(item,name as CFString,&value) {
+        case .attributeUnsupported: return .unsupported
+        case .noValue: return .noValue
+        case .success:
+            guard let value else { return .failed }
+            if CFGetTypeID(value) == CFBooleanGetTypeID(), let flag = value as? Bool { return .flag(flag) }
+            if name == kAXTitleAttribute, let title = value as? String, title != "Skydive Launcher" {
+                return .otherTitle
+            }
+            return .present
+        default: return .failed
+        }
+    }
+
+    func settableFact(_ item: Item, _ name: String) -> AXFact {
+        var result = DarwinBoolean(false)
+        switch AXUIElementIsAttributeSettable(item,name as CFString,&result) {
+        case .attributeUnsupported: return .unsupported
+        case .success: return .flag(result.boolValue)
+        default: return .failed
+        }
+    }
+
     func focus(_ field: Item) -> Bool {
         if flag(field,kAXFocusedAttribute) == true { return true }
         guard AXUIElementSetAttributeValue(field,kAXFocusedAttribute as CFString,kCFBooleanTrue) == .success
@@ -74,11 +119,67 @@ extension Mac: Controls {
     func settle() { Thread.sleep(forTimeInterval: 0.25) }
 }
 
+struct AuxiliaryPanel<Item: Equatable>: Equatable {
+    let window, group: Item
+}
+
 struct Launcher<Item: Equatable>: Equatable {
     let target: Target<Item>
     let group: Item
     let button: Item
     let sendEnabled: Bool
+    let panel: AuxiliaryPanel<Item>?
+    let hierarchy: [[Item]]
+}
+
+// Only the observed non-input wrapper is eligible. Never perform its AXRaise action.
+private func auxiliary<D: Controls>(_ d: D, _ app: D.Item, _ pid: pid_t,
+                                    _ window: D.Item) throws -> AuxiliaryPanel<D.Item> {
+    let absent: [AXFact] = [.unsupported,.noValue]
+    let inactive: [AXFact] = [.unsupported,.flag(false)]
+    guard d.owns(pid,window), d.element(window,kAXParentAttribute) == app,
+          d.text(window,kAXRoleAttribute) == kAXWindowRole,
+          d.text(window,kAXSubroleAttribute) == kAXSystemDialogSubrole,
+          (absent + [.otherTitle]).contains(d.fact(window,kAXTitleAttribute)),
+          d.fact(window,kAXModalAttribute) == .flag(false),
+          d.fact(window,kAXMainAttribute) == .flag(false),
+          d.actions(window) == [kAXRaiseAction],
+          d.settableFact(window,kAXValueAttribute) == .unsupported,
+          let children = d.children(window,kAXChildrenAttribute), children.count == 1,
+          let group = children.first, group != window, d.owns(pid,group),
+          d.element(group,kAXParentAttribute) == window, d.element(group,kAXWindowAttribute) == window,
+          d.text(group,kAXRoleAttribute) == kAXGroupRole,
+          absent.contains(d.fact(group,kAXSubroleAttribute)),
+          inactive.contains(d.fact(group,kAXModalAttribute)),
+          inactive.contains(d.fact(group,kAXMainAttribute)),
+          d.children(group,kAXChildrenAttribute) == [], d.actions(group) == [],
+          d.settableFact(group,kAXValueAttribute) == .flag(false)
+    else { throw Failure.system_panel_unknown }
+    // Sheets and any other descendants fail the exact two-node tree above.
+    // Reject linked controls too, including ones not in AXChildren.
+    for node in [window,group] {
+        guard d.fact(node,kAXFocusedAttribute) == .flag(false),
+              d.settableFact(node,kAXFocusedAttribute) == .flag(false),
+              inactive.contains(d.fact(node,kAXEnabledAttribute)),
+              inactive.contains(d.settableFact(node,kAXSelectedTextAttribute)),
+              inactive.contains(d.settableFact(node,kAXSelectedTextRangeAttribute))
+        else { throw Failure.system_panel_unknown }
+        for name in [kAXDefaultButtonAttribute,kAXCancelButtonAttribute,kAXFocusedUIElementAttribute,
+                     kAXCloseButtonAttribute,kAXZoomButtonAttribute,kAXMinimizeButtonAttribute,
+                     kAXToolbarButtonAttribute,kAXFullScreenButtonAttribute] {
+            guard absent.contains(d.fact(node,name)) else { throw Failure.system_panel_with_controls }
+        }
+    }
+    return AuxiliaryPanel(window:window,group:group)
+}
+
+func verifyKeyboard<D: Controls>(_ d: D, _ ui: Launcher<D.Item>) throws {
+    let target = ui.target
+    let app = d.application(target.pid)
+    guard d.frontmost(target.pid), d.element(app,kAXFocusedWindowAttribute) == target.window,
+          d.element(app,kAXFocusedUIElementAttribute) == target.field,
+          d.flag(target.field,kAXFocusedAttribute) == true, d.systemFocus() == target.field
+    else { throw Failure.keyboard_focus }
 }
 
 // AXValue and AXPress address these objects directly, independent of keyboard focus.
@@ -102,10 +203,12 @@ func launcher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, waiting: Bool = fal
     guard d.text(w,kAXTitleAttribute) == "Skydive Launcher",
           d.flag(w,kAXMinimizedAttribute) != true else { throw Failure.launcher_title }
 
+    var hierarchy: [[D.Item]] = []
     func nodes(_ parent: D.Item) throws -> [D.Item] {
         guard let nodes = d.children(parent,kAXChildrenAttribute), nodes.count <= 16,
               nodes.allSatisfy({ d.owns(pid,$0) && d.element($0,kAXParentAttribute) == parent })
         else { throw Failure.launcher_hierarchy }
+        hierarchy.append([parent] + nodes)
         return nodes
     }
     func one(_ list: [D.Item], _ role: String, _ failure: Failure) throws -> D.Item {
@@ -209,8 +312,12 @@ func launcher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, waiting: Bool = fal
         }
     }
     guard let button = action else { throw Failure.send_unavailable }
-    return Launcher(target: Target(pid: pid,window: w,field: field), group: group,
-                    button: button, sendEnabled: sendEnabled)
+    guard windows.count <= 2 else { throw Failure.competing_window }
+    let panel = try windows.first(where: { $0 != w }).map { try auxiliary(d,app,pid,$0) }
+    let ui = Launcher(target: Target(pid: pid,window: w,field: field), group: group,
+                      button: button, sendEnabled: sendEnabled,panel:panel,hierarchy:hierarchy)
+    if panel != nil { try verifyKeyboard(d,ui) }
+    return ui
 }
 
 func validateField<D: Controls>(_ d: D, _ ui: Launcher<D.Item>, _ expected: String) throws {

@@ -12,13 +12,27 @@ struct Automation<D: Controls> {
         guard try desktop.processStamp(process.pid) == process else { throw Failure.process_changed }
     }
 
+    private func checkedReturn(_ ui: Launcher<D.Item>, request: String,
+                               process: ProcessStamp, ticket: Ticket) throws -> () -> Void {
+        let post = try desktop.prepareReturn(ui,request:request,process:process)
+        guard try launcher(desktop,pid:process.pid,filled:false) == ui,
+              try store().baseline(excluding:ticket.id) == ticket.base else { throw Failure.target_changed }
+        try verifyKeyboard(desktop,ui)
+        try validateField(desktop,ui,request)
+        try verify(process)
+        let blockers = desktop.inputBlockers()
+        guard blockers.isEmpty else { throw ReturnBlocked(reasons:blockers) }
+        return post
+    }
+
     private func waitForSend(_ initial: Launcher<D.Item>, request: String, process: ProcessStamp) throws -> Launcher<D.Item> {
         let deadline = now() + 3
         for _ in 0..<12 {
             desktop.settle()
             let ui = try launcher(desktop, pid: initial.target.pid, filled: true, waiting: true)
             try verify(process)
-            guard ui.target == initial.target, ui.group == initial.group,
+            guard ui.target == initial.target, ui.group == initial.group, ui.panel == initial.panel,
+                  ui.hierarchy == initial.hierarchy,
                   desktop.flag(ui.target.field,kAXFocusedAttribute) == true else { throw Failure.target_changed }
             try validateField(desktop,ui,request)
             guard now() <= deadline else { break }
@@ -121,7 +135,7 @@ struct Automation<D: Controls> {
                     try validateField(desktop,initial,"")
                     try verify(process)
                     if useReturn {
-                        _ = try desktop.prepareReturn(initial,request:"",process:process)
+                        _ = try checkedReturn(initial,request:"",process:process,ticket:ticket)
                     } else if !desktop.focus(initial.target.field) { throw Failure.editor_disabled }
                     guard try store().baseline(excluding:key) == base,
                           try launcher(desktop,pid: pid,filled: false) == initial,
@@ -130,13 +144,17 @@ struct Automation<D: Controls> {
                     if prior == nil { try journal.save(ticket, reserve: false) }
                     try validateField(desktop,initial,"")
                     try verify(process)
+                    if useReturn {
+                        _ = try checkedReturn(initial,request:"",process:process,ticket:ticket)
+                    }
                     guard desktop.insert(initial.target.field, request) else { throw Failure.write_uncertain }
                     if useReturn { desktop.settle() }
                     if ticket.process == nil {
                         // Only a newly written, read-back draft can acquire a stamp.
                         // Leave the legacy receipt unchanged on any uncertainty.
                         let fresh = try launcher(desktop,pid:pid,filled:true,waiting:true)
-                        guard fresh.target == initial.target, fresh.group == initial.group,
+                        guard fresh.target == initial.target, fresh.group == initial.group, fresh.panel == initial.panel,
+                              fresh.hierarchy == initial.hierarchy,
                               desktop.flag(fresh.target.field,kAXFocusedAttribute) == true,
                               try store().baseline(excluding:key) == base else { throw Failure.target_changed }
                         try validateField(desktop,fresh,request)
@@ -151,8 +169,7 @@ struct Automation<D: Controls> {
                     filled = try launcher(desktop,pid:pid,filled:false)
                     guard filled == initial else { throw Failure.target_changed }
                     try validateField(desktop,filled,request)
-                    _ = try desktop.prepareReturn(filled, request:request, process:process)
-                    try verify(process)
+                    _ = try checkedReturn(filled,request:request,process:process,ticket:ticket)
                     if preflight { return report("return_ready",0) }
                 } else {
                     filled = try waitForSend(initial,request: request,process:process)
@@ -173,7 +190,7 @@ struct Automation<D: Controls> {
                     try verifyAndEdit(mac,final,request,probeTicket,checkOnly:true)
 #endif
                     if useReturn {
-                        let post = try desktop.prepareReturn(filled,request:request,process:process)
+                        let post = try checkedReturn(filled,request:request,process:process,ticket:ticket)
                         action = { post(); return true }
                     } else {
                         action = { desktop.press(filled.button) }

@@ -142,10 +142,10 @@ func testAutomation() throws {
                    .competing_window,.process_changed] {
         let f = try Fixture()
         f.ui.afterWrite = { $0.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
-        f.ui.returnGuard = { if $0 == 3 { throw reason } }
+        f.ui.returnGuard = { if $0 == 4 { throw reason } }
         f.expect("run",reason.rawValue,0,option:"--return")
         f.expect("result","withheld",0)
-        precondition(f.ui.returns == 0 && f.ui.returnChecks == 3)
+        precondition(f.ui.returns == 0 && f.ui.returnChecks == 4)
     }
     do {
         let f = try Fixture()
@@ -248,7 +248,7 @@ func testAutomation() throws {
     }
     do {
         let f = try Fixture()
-        f.ui.tree[1] = [9,2]
+        f.ui.installPanel()
         f.ui.tree[2] = [10,3]
         f.ui.tree[10] = []
         f.ui.labels[10] = [kAXRoleAttribute:kAXGroupRole]
@@ -395,8 +395,119 @@ func testAutomation() throws {
                         "unsupported_record","unsupported_record","unsupported_record"][i],1)
     }
     try testContinuityAndState()
+    try testAuxiliaryPanel()
     try testRelease()
     print("PASS: automatic submissions and rechecks with synthetic controls and SQLite")
+}
+
+private func testAuxiliaryPanel() throws {
+    func fixture() throws -> Fixture {
+        let f = try Fixture()
+        f.ui.installPanel()
+        f.ui.afterWrite = { $0.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
+        return f
+    }
+    do {
+        let f = try fixture()
+        f.expect("run","result",0,option:"--return")
+        precondition(f.ui.returns == 1 && f.ui.writes == 1)
+    }
+    var denials = 0
+    func reject(_ code: String = "system_panel_unknown", _ change: (Fake) -> Void) throws {
+        let f = try fixture()
+        change(f.ui)
+        f.expect("run",code,0,option:"--return")
+        precondition(f.ui.writes == 0 && f.ui.returns == 0)
+        denials += 1
+    }
+    for name in [kAXModalAttribute,kAXMainAttribute,kAXFocusedAttribute] {
+        for value in [AXFact.unsupported,.noValue,.failed,.present,.flag(true)] {
+            try reject { $0.facts[90]?[name] = value }
+        }
+    }
+    for node in [90,91] {
+        try reject { $0.actionMap[node] = nil }
+        try reject { $0.actionMap[node]?.append(kAXPressAction) }
+        try reject { $0.tree[node] = nil }
+        try reject { $0.links[node]?[kAXParentAttribute] = 2 }
+        try reject { $0.facts[node]?[kAXEnabledAttribute] = .failed }
+        try reject { $0.facts[node]?[kAXFocusedAttribute] = .flag(true) }
+        for name in [kAXFocusedAttribute,kAXValueAttribute,kAXSelectedTextAttribute,kAXSelectedTextRangeAttribute] {
+            try reject { $0.setters[node]?[name] = .flag(true) }
+            try reject { $0.setters[node]?[name] = .failed }
+        }
+        for name in [kAXDefaultButtonAttribute,kAXCancelButtonAttribute,kAXFocusedUIElementAttribute] {
+            try reject("system_panel_with_controls") { $0.facts[node]?[name] = .present }
+            try reject("system_panel_with_controls") { $0.facts[node]?[name] = .failed }
+        }
+    }
+    for role in [kAXButtonRole,kAXTextFieldRole,kAXTextAreaRole,kAXProgressIndicatorRole,
+                 kAXBusyIndicatorRole,kAXSheetRole,kAXUnknownRole,kAXGroupRole] {
+        try reject { ui in
+            ui.tree[91] = [92]
+            ui.labels[92] = [kAXRoleAttribute:role]
+            ui.links[92] = [kAXParentAttribute:91]
+        }
+    }
+    try reject { $0.labels[90]?[kAXSubroleAttribute] = kAXStandardWindowSubrole }
+    try reject { $0.facts[90]?[kAXTitleAttribute] = .failed }
+    try reject { $0.actionMap[90] = [] }
+    try reject { $0.tree[90] = [] }
+    try reject { $0.tree[90] = [91,91] }
+    try reject { $0.foreign = 91 }
+    try reject { $0.links[91]?[kAXWindowAttribute] = 2 }
+    try reject { $0.setters[91]?[kAXValueAttribute] = .unsupported }
+    try reject { $0.setters[90]?[kAXFocusedAttribute] = .unsupported }
+    try reject("launcher_windows") { $0.foreign = 90 }
+    try reject("competing_window") { $0.tree[1]?.append(90) }
+    try reject("keyboard_focus") { $0.keyboard = nil }
+    try reject("keyboard_focus") { $0.keyboard = 91 }
+    try reject("keyboard_focus") { $0.links[1]?[kAXFocusedUIElementAttribute] = 90 }
+    try reject("keyboard_focus") { $0.flags[5]?[kAXFocusedAttribute] = false }
+    try reject("input_method") { $0.returnGuard = { _ in throw Failure.input_method } }
+    for phase in [2,4] {
+        for code in [Failure.input_method,.user_active,.keyboard_focus,.system_panel_unknown,.duplicate_id] {
+            let f = try fixture()
+            f.ui.returnGuard = { [unowned f] check in
+                guard check == phase else { return }
+                switch code {
+                case .input_method,.user_active: f.ui.inputFailures = [code]
+                case .keyboard_focus: f.ui.keyboard = nil
+                case .system_panel_unknown: f.ui.actionMap[91] = [kAXPressAction]
+                default: f.put(Ticket.tag(f.id) + "manual")
+                }
+            }
+            f.expect("run",code.rawValue,0,option:"--return")
+            precondition(f.ui.returns == 0 && f.ui.writes == (phase == 2 ? 0 : 1))
+            denials += 1
+        }
+    }
+    // Change the panel, launcher hierarchy or focus after one successful check.
+    for (i,code) in ["target_changed","target_changed","target_changed","target_changed",
+                     "keyboard_focus","system_panel_unknown","target_changed"].enumerated() {
+        let f = try fixture()
+        f.ui.returnGuard = { [unowned f] check in
+            guard check == (i == 0 ? 1 : 4) else { return }
+            switch i {
+            case 0,1: f.ui.installPanel(window:93,group:94)
+            case 2: f.ui.installPanel(group:94)
+            case 3: f.ui.tree[1] = [2]
+            case 4: f.ui.keyboard = 91
+            case 5: f.ui.facts[90]?[kAXMainAttribute] = .failed
+            default:
+                f.ui.tree[3] = [93,7,8]
+                f.ui.tree[93] = [4]
+                f.ui.labels[93] = [kAXRoleAttribute:kAXGroupRole]
+                f.ui.links[93] = [kAXParentAttribute:3]
+                f.ui.links[4]?[kAXParentAttribute] = 93
+            }
+        }
+        f.expect("run",code,0,option:"--return")
+        precondition(f.ui.returns == 0 && f.ui.writes == (i == 0 ? 0 : 1))
+        if i > 0 { f.expect("result","withheld",0) }
+        denials += 1
+    }
+    print("PASS: exact AXRaise panel and \(denials) rejection cases")
 }
 
 private func testContinuityAndState() throws {
@@ -478,7 +589,7 @@ private func testContinuityAndState() throws {
     do {
         let f = try Fixture()
         f.ui.afterWrite = { $0.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
-        f.ui.returnGuard = { [unowned f] in if $0 == 3 { f.ui.launched.addTimeInterval(1) } }
+        f.ui.returnGuard = { [unowned f] in if $0 == 4 { f.ui.launched.addTimeInterval(1) } }
         f.expect("run","process_changed",0,option:"--return")
         precondition(f.ui.returns == 0)
     }

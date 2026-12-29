@@ -21,7 +21,8 @@ func verifyAndEdit(_ mac: Mac, _ initial: Launcher<Mac.Item>, _ request: String,
     func verify(_ expected: String, location: Int, count: Int) throws -> Launcher<Mac.Item> {
         guard try Store.current().baseline(excluding: ticket.id) == ticket.base else { throw Failure.store_changed }
         let ui = try launcher(mac,pid:pid,filled:true,waiting:true)
-        guard ui.group == initial.group, ui.target == initial.target,
+        guard ui.group == initial.group, ui.target == initial.target, ui.panel == initial.panel,
+              ui.hierarchy == initial.hierarchy,
               mac.flag(field,kAXFocusedAttribute) == true,
               mac.element(app,kAXFocusedUIElementAttribute) == field,
               mac.element(app,kAXFocusedWindowAttribute) == initial.target.window

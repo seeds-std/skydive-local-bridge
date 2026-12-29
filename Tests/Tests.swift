@@ -29,6 +29,32 @@ final class Fake: Controls {
     var pressOK = true
     var returnChecks = 0, returns = 0
     var returnGuard: ((Int) throws -> Void)?
+    var keyboard: Int? = 5
+    var inputFailures: [Failure] = []
+    func inputBlockers() -> [Failure] { inputFailures }
+    var actionMap: [Int:[String]] = [:]
+    var facts: [Int:[String:AXFact]] = [:]
+    var setters: [Int:[String:AXFact]] = [:]
+    func systemFocus() -> Int? { keyboard }
+    func actions(_ item: Int) -> [String]? { actionMap[item] }
+    func fact(_ item: Int, _ name: String) -> AXFact { facts[item]?[name] ?? .unsupported }
+    func settableFact(_ item: Int, _ name: String) -> AXFact { setters[item]?[name] ?? .unsupported }
+    func installPanel(window: Int = 90, group: Int = 91) {
+        tree[1] = [window,2]
+        tree[window] = [group]
+        tree[group] = []
+        labels[window] = [kAXRoleAttribute:kAXWindowRole, kAXSubroleAttribute:kAXSystemDialogSubrole]
+        labels[group] = [kAXRoleAttribute:kAXGroupRole]
+        links[window] = [kAXParentAttribute:1]
+        links[group] = [kAXParentAttribute:window,kAXWindowAttribute:window]
+        actionMap[window] = [kAXRaiseAction]
+        actionMap[group] = []
+        facts[window] = [kAXModalAttribute:.flag(false),kAXMainAttribute:.flag(false),
+                         kAXFocusedAttribute:.flag(false),kAXDefaultButtonAttribute:.noValue]
+        facts[group] = [kAXFocusedAttribute:.flag(false)]
+        setters[window] = [kAXFocusedAttribute:.flag(false)]
+        setters[group] = [kAXFocusedAttribute:.flag(false),kAXValueAttribute:.flag(false)]
+    }
     var launched = Date(timeIntervalSince1970: 1_800_000_000.125)
     func processStamp(_ pid: pid_t) throws -> ProcessStamp {
         ProcessStamp(pid: pid, launched: launched)
