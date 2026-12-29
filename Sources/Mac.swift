@@ -42,7 +42,7 @@ struct Mac: Desktop {
         return AXUIElementGetPid(item, &owner) == .success && owner == pid
     }
 
-    private func attribute(_ item: Item, _ name: String) -> CFTypeRef? {
+    func attribute(_ item: Item, _ name: String) -> CFTypeRef? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(item, name as CFString, &value) == .success
         else { return nil }

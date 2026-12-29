@@ -3,7 +3,7 @@ import Foundation
 import Security
 
 // No live app or AX calls. IDs: app 1, window 2, group 3, scroll area 4, editor 5.
-final class Fake: Desktop {
+final class Fake: Controls {
     var trusted = true
     var processFailure: Failure?
     var active = true
@@ -23,6 +23,27 @@ final class Fake: Desktop {
     var flags = [1: [kAXFrontmostAttribute: true], 5: [kAXEnabledAttribute: true, kAXFocusedAttribute: true]]
     var inspections = 0, reads = 0, writes = 0, locks = 0, waits = 0
     var beforeInspection: ((Fake) -> Void)?
+    var afterWrite: ((Fake) -> Void)?
+    var send: ((String) -> Void)?
+    var presses = 0
+    var pressOK = true
+    var tree = [1:[2], 2:[3], 3:[4,7,8], 4:[5]]
+    init() {
+        links[7] = [kAXWindowAttribute: 2,kAXParentAttribute: 3]
+        links[8] = links[7]
+        labels[7] = [kAXRoleAttribute:kAXButtonRole,kAXDescriptionAttribute:"Speak to Skydive"]
+        labels[8] = [kAXRoleAttribute:kAXButtonRole,kAXDescriptionAttribute:"Stop Skydive"]
+        flags[7] = [kAXEnabledAttribute:true]
+    }
+    func children(_ item: Int, _ name: String) -> [Int]? { tree[item] }
+    func visible(_ pid: pid_t) -> Bool { active }
+    func settle() { afterWrite?(self) }
+    func press(_ button: Int) -> Bool {
+        precondition(button == 7 && presses == 0)
+        presses += 1
+        send?(labels[5]![kAXValueAttribute]!)
+        return pressOK
+    }
     func signedPID() throws -> pid_t {
         inspections += 1
         beforeInspection?(self)
@@ -44,6 +65,8 @@ final class Fake: Desktop {
         precondition(item == 5 && labels[item]?[kAXValueAttribute] == "")
         writes += 1
         labels[item]?[kAXValueAttribute] = readback ?? value
+        labels[7]?[kAXDescriptionAttribute] = "Send"
+        characters = value.utf16.count
         return writeOK
     }
 }
@@ -135,6 +158,7 @@ final class Fake: Desktop {
         }
         var requirement: SecRequirement?
         precondition(SecRequirementCreateWithString(Mac.requirement as CFString, [], &requirement) == 0)
+        try testAutomation()
         try lockExecutable()
         do { try lockExecutable(); fatalError("Unexpected duplicate lock") } catch Failure.busy {}
         print("PASS: \(count) synthetic cases, signature requirement syntax, exclusive lock")

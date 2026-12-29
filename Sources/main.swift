@@ -11,8 +11,18 @@ func stdinLine() throws -> Data {
     return data
 }
 
-let (report, status) = run(Array(CommandLine.arguments.dropFirst()), Mac(),
-                           read: stdinLine, lock: lockExecutable, delay: { Thread.sleep(forTimeInterval: 5) })
+func main(_ args: [String]) -> (Report, Int32) {
+    if let command = args.first, ["run","send","wait","result","id","store-check"].contains(command) {
+        let automation = Automation(desktop: Mac(), store: Store.current, openJournal: {
+            guard let dir = Bundle.main.executableURL?.deletingLastPathComponent() else { throw Failure.ticket_error }
+            return try Journal(directory: dir.appendingPathComponent("bridge-receipts"))
+        })
+        return automation.handle(args, read: stdinLine, lock: lockExecutable)
+    }
+    return run(args, Mac(), read: stdinLine, lock: lockExecutable, delay: { Thread.sleep(forTimeInterval: 5) })
+}
+
+let (report, status) = main(Array(CommandLine.arguments.dropFirst()))
 let encoder = JSONEncoder()
 encoder.outputFormatting = .sortedKeys
 if var json = try? encoder.encode(report) {

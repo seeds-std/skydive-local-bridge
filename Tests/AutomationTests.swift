@@ -1,0 +1,215 @@
+import ApplicationServices
+import Foundation
+import SQLite3
+
+private final class Fixture {
+    let root = URL(fileURLWithPath: ".build").appendingPathComponent(UUID().uuidString)
+    let ui = Fake()
+    let id = UUID().uuidString
+    let submission = UUID().uuidString
+    var db: OpaquePointer?
+    var time = 0.0
+    var url: URL { root.appendingPathComponent("primary.sqlite3") }
+    var journal: URL { root.appendingPathComponent("receipts") }
+    var original = ""
+    var onWait: (() -> Void)?
+    let input = "Add 246 and 137. Return the answer prefixed by PICO-"
+
+    init() throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        precondition(sqlite3_open(url.path,&db) == SQLITE_OK)
+        sql("""
+            PRAGMA user_version=4;
+            CREATE TABLE tasks (id INTEGER PRIMARY KEY, record BLOB NOT NULL);
+            CREATE TABLE pending (id TEXT);
+            """)
+        ui.send = { [unowned self] request in
+            original = request
+            put(request)
+        }
+    }
+    deinit {
+        sqlite3_close(db)
+        try? FileManager.default.removeItem(at: root)
+    }
+    func sql(_ sql: String) {
+        precondition(sqlite3_exec(db, sql,nil,nil,nil) == SQLITE_OK)
+    }
+    func put(_ request: String, key: Int = 1, body: String = "PICO-383", tag: Bool = true,
+             edit: (inout [String:Any]) -> Void = { _ in }) {
+        let start = request.components(separatedBy: "prefixed with ").last!.split(separator:" ").first!
+        let end = request.components(separatedBy: "suffixed with ").last!.split(separator:" ").first!
+        var row: [String:Any] = [
+            "id":key, "request":request, "state":"done", "source":"typed", "submission_id":submission,
+            "title":tag ? "\(start)\(body)\(end)" : body, "reason":"success", "deactivated":42.0, "hidden":false
+        ]
+        edit(&row)
+        let hex = try! JSONSerialization.data(withJSONObject: row).map { String(format:"%02x",$0) }.joined()
+        sql("INSERT OR REPLACE INTO tasks VALUES(\(key),X'\(hex)')")
+    }
+
+    @discardableResult
+    func expect(_ command: String, _ code: String, _ presses: Int, key: String? = nil,
+                line: UInt = #line) -> Report {
+        var a = Automation(desktop: ui, store: { try Store(self.url) },
+                           openJournal: { try Journal(directory: self.journal) })
+        a.now = { self.time }
+        a.pause = { self.time += 5; self.onWait?() }
+        let (report,rc) = a.handle([command,key ?? id],read: {
+            precondition(["run","send"].contains(command))
+            return Data(self.input.utf8)
+        }, lock: { precondition(["run","send"].contains(command)) })
+        precondition(report.code == code && report.id == (key ?? id) && ui.presses == presses,
+                     "line \(line) expected \(code), got \(report.code), presses \(ui.presses)")
+        precondition(!report.retry && report.ok == (rc == 0))
+        if code == "result" {
+            precondition(report.text == "PICO-383" && report.completed == true && report.accepted == true
+                         && report.sendAttempted == true && report.source == "skydive_task_title")
+        } else {
+            precondition(report.text == nil)
+        }
+        return report
+    }
+}
+
+func testAutomation() throws {
+    do {
+        let f = try Fixture()
+        f.expect("run","result",1)
+        f.expect("result","result",1)
+        f.expect("wait","result",1)
+        f.expect("send","duplicate_id",1)
+        let saved = try String(contentsOf: f.journal.appendingPathComponent("tickets.json"),encoding:.utf8)
+        precondition(!saved.contains(f.input) && !saved.contains("PICO-383"))
+        f.put(f.original) { $0["submission_id"] = UUID().uuidString }
+        f.expect("result","ambiguous",1)
+        f.sql("DELETE FROM tasks")
+        f.expect("result","store_changed",1)
+    }
+    do {
+        let f = try Fixture()
+        f.ui.send = { [unowned f] s in
+            f.original = s
+            f.put(s) { $0["state"] = "running" }
+        }
+        let r = f.expect("send","accepted",1)
+        precondition(r.sendAttempted == true && r.accepted == true && r.completed == false)
+        f.expect("result","pending",1)
+        f.onWait = { [unowned f] in f.put(f.original) }
+        f.expect("wait","result",1)
+    }
+    do {
+        let f = try Fixture()
+        f.ui.send = { [unowned f] in f.original = $0 }
+        let r = f.expect("run","timeout",1)
+        precondition(r.sendAttempted == true && r.accepted == false)
+        f.expect("result","unconfirmed",1)
+        f.expect("run","duplicate_id",1)
+        f.expect("send","other_request",1,key: UUID().uuidString)
+        f.put(f.original)
+        f.expect("result","result",1)
+    }
+    do {
+        let f = try Fixture()
+        f.ui.pressOK = false
+        f.expect("send","send_uncertain",1)
+        f.expect("wait","result",1)
+    }
+    do {
+        // Power loss between recording intent and observing AXPress must not enable another click.
+        let f = try Fixture()
+        var ticket = Ticket(id: f.id, base: try Store(f.url).baseline())
+        let request = try ticket.wrap(f.input)
+        do {
+            let journal = try Journal(directory: f.journal)
+            try journal.save(ticket, reserve: true)
+            _ = withExtendedLifetime(journal) { f.expect("send","busy",0) }
+        }
+        let unknown = f.expect("result","unconfirmed",0)
+        precondition(unknown.sendAttempted == nil)
+        f.expect("send","duplicate_id",0)
+        f.expect("run","other_request",0,key:UUID().uuidString)
+        f.put(request,body:"You asked: \(f.input)")
+        f.expect("result","invalid_reply",0)
+    }
+    do {
+        let f = try Fixture()
+        f.expect("result","unknown_id",0)
+        f.ui.trusted = false
+        f.expect("run","no_accessibility",0)
+        f.ui.trusted = true
+        f.ui.processFailure = .unverified_app
+        f.expect("run","unverified_app",0)
+        f.ui.processFailure = nil
+        f.ui.characters = 1
+        f.expect("run","not_empty",0)
+        f.ui.characters = 0
+        f.ui.tree[1] = [2,2]
+        f.expect("run","wrong_target",0)
+        f.ui.tree[1] = [2]
+        f.sql("INSERT INTO pending VALUES('busy')")
+        f.expect("run","busy",0)
+        f.sql("DELETE FROM pending; PRAGMA user_version=5")
+        f.expect("run","unsupported_schema",0)
+        precondition(f.ui.writes == 0)
+    }
+    for change in 0...6 {
+        let f = try Fixture()
+        f.ui.afterWrite = { ui in
+            switch change {
+            case 0: ui.labels[7]?[kAXDescriptionAttribute] = "Stop"
+            case 1: ui.tree[3]?.append(7)
+            case 2: ui.foreign = 7
+            case 3: ui.flags[7]?[kAXEnabledAttribute] = false
+            case 4: ui.links[7]?[kAXWindowAttribute] = 3
+            case 5: ui.labels[5]?[kAXValueAttribute] = "changed"
+            default: ui.active = false
+            }
+        }
+        f.expect("run",["send_unavailable","send_unavailable","wrong_target","send_unavailable",
+                        "send_unavailable","target_changed","target_changed"][change],0)
+    }
+    do {
+        let f = try Fixture()
+        f.ui.beforeInspection = { ui in
+            if ui.inspections == 5 { ui.labels[5]?[kAXValueAttribute] = "changed" }
+        }
+        f.expect("run","target_changed",0)
+        f.expect("result","withheld",0)
+    }
+    do {
+        let f = try Fixture()
+        f.ui.afterWrite = { [unowned f] _ in f.put("parallel", key: 8) }
+        f.expect("run","target_changed",0)
+    }
+    do {
+        let f = try Fixture()
+        f.put("[Bridge \(f.id)] old")
+        f.expect("run","duplicate_id",0)
+        f.put("old")
+        f.ui.send = { [unowned f] s in f.put("different request",key:2) }
+        f.expect("run","timeout",1)
+    }
+    for i in 0...10 {
+        let f = try Fixture()
+        f.ui.send = { [unowned f] s in
+            switch i {
+            case 0: f.put(s,tag:false)
+            case 1: f.put(s,body:f.input)
+            case 2: f.put(s) { $0["source"] = "voice" }
+            case 3: f.put(s) { $0["id"] = 99 }
+            case 4: f.put(s) { $0["reason"] = "cancelled" }
+            case 5: f.put(s) { $0["request"] = s + "!" }
+            case 6: f.put(s); f.put(s,key:2) { $0["submission_id"] = UUID().uuidString }
+            case 7: f.put(s); f.put("other",key:2)
+            case 8: f.put(s) { $0["submission_id"] = nil }
+            case 9: f.put(s) { $0["hidden"] = true }
+            default: f.put(s) { $0["state"] = "mystery" }
+            }
+        }
+        f.expect("run",["invalid_reply","invalid_reply","unsupported_record","unsupported_record",
+                        "task_failed","unsupported_record","ambiguous","ambiguous",
+                        "unsupported_record","unsupported_record","unsupported_record"][i],1)
+    }
+    print("PASS: automatic submissions and rechecks with synthetic controls and SQLite")
+}

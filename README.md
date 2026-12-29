@@ -1,39 +1,55 @@
 # skydive-local-bridge
 
-この Mac で起動中の OpenAI Skydive に短い依頼を下書きする自作 CLI です。**公式連携ではありません。送信は画面で内容と対象を確認し、ご自身で行ってください。** 返答と依頼を安全に対応付けられる UI 情報は確認できず、返答取得は未対応です。
+この Mac で起動中の OpenAI Skydive に短い依頼を渡す自作 Swift CLI です。公式連携ではありません。**実際に送信するのは `run` と `send` だけです。** Skydive は画面を見て操作でき、送信は利用枠を消費します。
 
 ## ビルドとテスト
 
-macOS と Apple の Swift コンパイラが必要です。プロジェクト直下で実行します。パッケージの取得はありません。
+Apple の Swift コンパイラと macOS 標準の SQLite を使います。プロジェクト直下で実行してください。テストは合成 UI・合成 DB を使用し、実機には送信しません。
 
 ```sh
 mkdir -p .build
 swiftc Sources/*.swift -o .build/skydive-bridge
-swiftc Sources/Bridge.swift Sources/Mac.swift Tests/Tests.swift -o .build/bridge-tests
+swiftc Sources/{Automation,Bridge,Launcher,Mac,Store,Tickets}.swift Tests/*.swift -o .build/bridge-tests
 .build/bridge-tests
 ```
 
 ## Codex・Grok Bot・Orca から使う
 
-同じ Mac 上でローカルコマンドを実行できる場合の共通例です。ボットの設定変更は不要です。各行は個別に実行してください。
+同じ Mac でローカル実行できる場合の共通例です。ボットでは実行ファイルと引数を固定し、本文をシェル展開せず標準入力に直接渡して閉じます。まず送信せずに確認します。
 
 ```sh
 bridge="$PWD/.build/skydive-bridge"
 "$bridge" status
+"$bridge" store-check
 printf '%s\n' 'テスト項目を3つ挙げて' | "$bridge" preview --show-text
-"$bridge" check --after-5s
-printf '%s\n' 'テスト項目を3つ挙げて' | "$bridge" draft --after-5s
+"$bridge" id
 ```
 
-- `status` はアクセシビリティ権限の有無と起動中のアプリの署名を確認します。画面は読みません。`preview` は UI に接続せず、通常はバイト数だけ、`--show-text` 指定時だけ本文も返します。
-- `check` は対象が空欄かを読み取り、`draft` だけが書き込みます。`--after-5s` を付けた場合は実行後5秒以内に Skydive Launcher を前面にし、空の「Control computer」欄を自分でクリックしてください。省略時は即時判定です。結果が出るまで他の操作を控えてください。
-- 入力は標準入力から UTF-8 の1行、最大1024バイト。末尾の改行1つを除き、空白だけの文、制御文字、複数行は拒否します。ボットでは実行ファイルと引数を固定し、本文をシェルに展開せず標準入力に直接渡して閉じます。CLI は本文を保存しません。シェル履歴やボットの記録には注意してください。
+- `status` は起動中のアプリの署名と実行元のアクセシビリティ権限、`store-check` はタスク DB の形式と空き状態を確認します。どちらも入力欄は操作しません。`preview` は通常バイト数だけ、`--show-text` 指定時だけ本文も返します。
+- `check --after-5s` は手動で選んだ空欄の確認、`printf '%s\n' '依頼文' | "$bridge" draft --after-5s` は下書きのみです。5秒以内に Launcher を前面にし「Control computer」欄をクリックします。オプション省略時は即時判定です。
 
-出力は JSON 1行です。例 `{"bytes":9,"code":"draft_verified","ok":true,"retry":false}`。終了値は 0 成功、2 引数・入力、3 権限なし、4 起動数・署名、5 欄の不一致・既存入力・競合等、6 書き込みや出力の結果不明、7 返答取得未対応です。**自動再試行は禁止です。** `write_uncertain`、タイムアウト、出力欠落時は既に入力された可能性があるため画面で確認してください。`draft_verified` は欄の値を照合できたことだけを示します。
+### 1件を送って確認する
+
+`id` の JSON に含まれる UUID を保存し、下の変数に入れてください。Skydive Launcher を表示し、欄を空にして、他の操作を止めます。**次の例は1件を実送信します。** フォーカス操作や Enter は不要です。
+
+```sh
+request_id='ここを発行済みUUIDに置換'
+printf '%s\n' 'ほかのアプリの操作、ファイルの参照や変更、外部通信をせず、文字列 PICO- に計算 246+137 の答えを続けた文字列だけを返してください。' | "$bridge" run "$request_id"
+```
+
+`run` は送信後約90秒待ちます。受領だけを先に確認する場合は同じ呼び出しの `run` を `send` に替えます（約5秒）。ID 省略時は自動発行しますが、出力を失っても追跡できるよう事前発行を推奨します。再照会は下のどちらかを使います。
+
+```sh
+"$bridge" result "$request_id"  # 即時、送信なし
+"$bridge" wait "$request_id"    # 最大約90秒、送信なし
+```
+
+- JSON 1行で `sendAttempted`（押下試行）、`accepted`（DB 照合）、`completed`（終了）を区別します。中断で押下不明なら再照会時に `sendAttempted` を省略します。**返答として扱うのは `code=result` の `text` だけです。** 上の例の期待値は `PICO-383` です。終了値は 0 正常、2 入力、3 権限、4 起動数・署名、5 画面・競合、6 操作結果不明、7 旧 reply 未対応、8 DB・ID・照合、9 未確定・タイムアウト・タスク失敗です。
+- 自動再送はしないでください。`timeout` はタスクを停止しません。`send_uncertain`、出力欠落、`other_request` では元の ID または `pendingID` を再照会します。照合不能が続く場合は Skydive で確認してください。入力後に停止すると下書きが残る場合があります。
 
 ## 権限と限界
 
-- `check` と `draft` には実行元のアクセシビリティ権限が必要です。権限は Skydive 専用に限定されず、実行元ごとに判定が異なる場合があります。CLI は許可を要求・変更しません。広い権限を渡したくない場合は `preview` までにしてください。
-- 起動中の1プロセスに対して Apple Developer ID、Team ID `2DC432GLL2`、署名識別子 `com.openai.sky.dive` をオフラインで検証します。オンライン失効確認はしません。前面のダイアログ、フォーカス、欄の所属・階層・説明・プレースホルダー、書込可否、空文字と文字数ゼロを確認します。属性不足や UI 変更時は中止します。
-- 下書き直前に再確認して `AXValue` を1回だけ設定します。同じ実行ファイルの並行書き込みを防ぎますが、確認と書き込みは不可分ではなく、手入力や別コピーとの競合は残ります。キー送信、クリップボード、常駐、通信、外部 CLI、非公開 API、DB・ログ・認証情報の参照は使いません。Skydive 自体の保存・同期動作は制御できません。
-- 実機では Launcher の表示と署名を確認しました。欄の全属性の一致、実入力、送信、各ボットからの起動は未検証です。テストは合成 UI を使います。
+- `check`、`draft`、`run`、`send` は実行元にアクセシビリティ権限が必要です。権限は Skydive 専用に限定されません。CLI は許可の要求・変更をしません。キー送信、クリップボード、常駐、独自の通信も使いません。
+- 送信時は Apple Developer ID、Team ID `2DC432GLL2`、署名識別子 `com.openai.sky.dive` をオフライン検証し、単一の Launcher、PID、空欄、送信直前の本文、Send ボタン、DB の空き状態を確認します。入力は UTF-8 1行・1024バイト以内。自動送信は前後空白不可で、照合用指示を含め UTF-16 で800単位までです。確認と操作の間に手入力や別コピーとの競合は残ります。
+- [Wangnov の公開仕様](https://github.com/Wangnov/skydive-cli#what-a-result-proves)を参考に、Skydive のローカルタスク DB（単一プロファイル、schema 4）を読み取り専用で参照します。送信前の最大 ID より新しい typed 記録で、依頼 ID、全文ハッシュ、タスクと送信の ID、成功終了、前後のランダムな目印が合った**タスクタイトル内の短文**だけを返します。通常のタイトルや会話履歴からは推測しません。内部形式変更、回答の省略、依頼文の反響や目印の欠落で取得できない場合があります。回答の正しさは保証しません。
+- 実行ファイル横の `bridge-receipts/` に ID、ハッシュ、目印、照合・送信状態を保存します。本文・回答は保存しません。再照会・重複防止のため、同じビルド先を使い、このディレクトリを保持してください。Skydive 側の保存、標準出力やボットの記録には注意してください。
