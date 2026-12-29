@@ -181,6 +181,24 @@ func testAutomation() throws {
         f.ui.decorative = true
         f.expect("run","result",1)
     }
+    for change in 0...4 {
+        let f = try Fixture()
+        f.ui.afterWrite = { ui in
+            if ui.observations < 5 { ui.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
+            if ui.observations == 3 {
+                switch change {
+                case 1: ui.labels[5]?[kAXValueAttribute] = "other"
+                case 2: ui.labels[5]?[kAXPlaceholderValueAttribute] = "Talk or type"
+                case 3: ui.flags[5]?[kAXFocusedAttribute] = false
+                default: break
+                }
+            }
+            if change != 4 && ui.observations == 5 { ui.labels[7]?[kAXDescriptionAttribute] = "Send" }
+        }
+        f.expect("run",["result","target_changed","editor_placeholder","target_changed","send_unavailable"][change],
+                 change == 0 ? 1 : 0)
+        precondition(f.ui.writes == 1 && f.ui.observations == [5,3,3,3,12][change])
+    }
     for change in 0...6 {
         let f = try Fixture()
         f.ui.afterWrite = { ui in

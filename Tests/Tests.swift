@@ -40,7 +40,8 @@ final class Fake: Controls {
     var decorative = false
     func inert(_ item: Int) -> Bool { decorative }
     func editorEnabled(_ item: Int) -> Bool { flag(item,kAXEnabledAttribute) == true }
-    func settle() { afterWrite?(self) }
+    var observations = 0
+    func settle() { observations += 1; afterWrite?(self) }
     func focus(_ field: Int) -> Bool { field == 5 }
     func insert(_ field: Int, _ value: String) -> Bool { setValue(field,value) }
     func press(_ button: Int) -> Bool {

@@ -76,11 +76,12 @@ struct Launcher<Item: Equatable>: Equatable {
     let target: Target<Item>
     let group: Item
     let button: Item
+    let sendEnabled: Bool
 }
 
 // AXValue and AXPress address these objects directly, independent of keyboard focus.
 // Accept only the single known launcher hierarchy. No global search, activation or keystrokes.
-func launcher<D: Controls>(_ d: D, pid: pid_t, filled: Bool) throws -> Launcher<D.Item> {
+func launcher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, waiting: Bool = false) throws -> Launcher<D.Item> {
     guard d.trusted else { throw Failure.no_accessibility }
     guard try d.signedPID() == pid, d.visible(pid) else { throw Failure.target_changed }
     let app = d.application(pid)
@@ -145,6 +146,7 @@ func launcher<D: Controls>(_ d: D, pid: pid_t, filled: Bool) throws -> Launcher<
     guard d.writable(field) else { throw Failure.not_writable }
 
     var action: D.Item?
+    var sendEnabled = false
     for item in contents {
         switch d.text(item,kAXRoleAttribute) {
         case kAXScrollAreaRole, kAXStaticTextRole: continue
@@ -160,15 +162,20 @@ func launcher<D: Controls>(_ d: D, pid: pid_t, filled: Bool) throws -> Launcher<
             guard let label = labels.first, labels.allSatisfy({ $0 == label }),
                   d.element(item,kAXWindowAttribute) == w else { throw Failure.send_unavailable }
             if label == "Stop Skydive" { continue } // Launcher close control, never pressed.
-            guard label == (filled ? "Send" : "Speak to Skydive"), action == nil,
-                  !filled || d.flag(item,kAXEnabledAttribute) == true
-            else { throw Failure.send_unavailable }
+            guard action == nil else { throw Failure.send_unavailable }
+            if filled && label == "Send" {
+                sendEnabled = d.flag(item,kAXEnabledAttribute) == true
+                guard sendEnabled || waiting else { throw Failure.send_unavailable }
+            } else {
+                guard (!filled || waiting) && label == "Speak to Skydive" else { throw Failure.send_unavailable }
+            }
             action = item
         default: throw Failure.wrong_target
         }
     }
     guard let button = action else { throw Failure.send_unavailable }
-    return Launcher(target: Target(pid: pid,window: w,field: field), group: group, button: button)
+    return Launcher(target: Target(pid: pid,window: w,field: field), group: group,
+                    button: button, sendEnabled: sendEnabled)
 }
 
 func validateField<D: Controls>(_ d: D, _ ui: Launcher<D.Item>, _ expected: String) throws {

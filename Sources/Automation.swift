@@ -8,6 +8,20 @@ struct Automation<D: Controls> {
     var now: () -> Double = { ProcessInfo.processInfo.systemUptime }
     var pause: () -> Void = { Thread.sleep(forTimeInterval: 0.5) }
 
+    private func waitForSend(_ initial: Launcher<D.Item>, request: String) throws -> Launcher<D.Item> {
+        let deadline = now() + 3
+        for _ in 0..<12 {
+            desktop.settle()
+            let ui = try launcher(desktop, pid: initial.target.pid, filled: true, waiting: true)
+            guard ui.target == initial.target, ui.group == initial.group,
+                  desktop.flag(ui.target.field,kAXFocusedAttribute) == true else { throw Failure.target_changed }
+            try validateField(desktop,ui,request)
+            guard now() <= deadline else { break }
+            if ui.sendEnabled { return ui }
+        }
+        throw Failure.send_unavailable
+    }
+
     func handle(_ args: [String], read: () throws -> Data, lock: () throws -> Void) -> (Report, Int32) {
         var id: String?
         var attempted: Bool? = false
@@ -62,15 +76,14 @@ struct Automation<D: Controls> {
                 try journal.save(ticket, reserve: false)
                 try validateField(desktop,empty,"")
                 guard desktop.insert(empty.target.field, request) else { throw Failure.write_uncertain }
-                desktop.settle()
-                let filled = try launcher(desktop,pid: pid,filled: true)
-                guard filled.target == empty.target, filled.group == empty.group else { throw Failure.target_changed }
-                try validateField(desktop,filled,request)
+                let filled = try waitForSend(empty,request: request)
                 ticket.stage = .armed
                 try journal.save(ticket, reserve: true)
                 do {
                     guard try store().baseline() == base,
-                          try launcher(desktop,pid: pid,filled: true) == filled else { throw Failure.target_changed }
+                          try launcher(desktop,pid: pid,filled: true) == filled,
+                          desktop.flag(filled.target.field,kAXFocusedAttribute) == true
+                    else { throw Failure.target_changed }
                     try validateField(desktop,filled,request)
                 } catch {
                     ticket.stage = .withheld
