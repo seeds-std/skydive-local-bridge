@@ -24,10 +24,18 @@ struct Automation<D: Controls> {
 
     func handle(_ args: [String], read: () throws -> Data, lock: () throws -> Void) -> (Report, Int32) {
         var id: String?
-        var attempted: Bool? = false
-        var accepted = false
-        var completed = false
+        // An inaccessible receipt is not evidence that an ID was never sent.
+        var attempted: Bool?
+        var accepted: Bool?
+        var completed: Bool?
         var pending: String?
+        func restore(_ saved: Ticket) throws {
+            guard saved.id == id, (saved.task == nil) == (saved.submission == nil),
+                  saved.finished == nil || saved.task != nil else { throw Failure.ticket_error }
+            attempted = saved.stage == .armed ? nil : saved.stage == .attempted
+            accepted = saved.task == nil ? nil : true
+            completed = saved.finished
+        }
         func report(_ code: String, _ exit: Int32, text: String? = nil) -> (Report,Int32) {
             (Report(ok: exit == 0, code: code, text: text, id: id, sendAttempted: attempted,
                     accepted: accepted, completed: completed, source: text == nil ? nil : "skydive_task_title",
@@ -55,17 +63,22 @@ struct Automation<D: Controls> {
             let journal: Journal
             if submit {
                 let input = try message(read())
-                guard desktop.trusted else { throw Failure.no_accessibility }
-                let pid = try desktop.signedPID()
                 try lock()
                 journal = try openJournal()
                 pending = journal.pending
                 // A stopped draft can only be staged again with the identical input,
                 // an empty editor and no matching DB record. Never repeat AXPress.
                 let prior = journal.lookup(key)
+                if let prior { try restore(prior) }
                 if let prior, prior.stage != .withheld || prior.task != nil { throw Failure.duplicate_id }
+                guard desktop.trusted else { throw Failure.no_accessibility }
+                let pid = try desktop.signedPID()
                 guard pending == nil else { throw Failure.other_request }
                 let base = try store().baseline(excluding: key)
+                if existing && prior == nil { throw Failure.unknown_id }
+                attempted = false
+                accepted = false
+                completed = false
                 ticket = prior ?? Ticket(id: key, base: base)
                 let request = try ticket.wrap(input)
                 if let prior, prior.base != base || prior.hash != ticket.hash { throw Failure.duplicate_id }
@@ -135,6 +148,8 @@ struct Automation<D: Controls> {
                 // Exactly one selected dispatch. Never fall back after attempting it.
                 let acknowledged = action()
                 attempted = true
+                accepted = nil
+                completed = nil
                 ticket.stage = .attempted
                 try journal.save(ticket, reserve: false)
                 if !acknowledged { return report("send_uncertain",6) }
@@ -142,7 +157,7 @@ struct Automation<D: Controls> {
                 journal = try openJournal()
                 guard let saved = journal.lookup(key), saved.id == key else { throw Failure.unknown_id }
                 ticket = saved
-                attempted = saved.stage == .armed ? nil : saved.stage == .attempted
+                try restore(saved)
             }
 
             let deadline = now() + (mode == "send" ? 5 : 90)
@@ -158,15 +173,27 @@ struct Automation<D: Controls> {
                         guard let ended = r.deactivated, ended.isFinite, ended > 0, !r.hidden,
                               let reason = r.reason else { throw Failure.unsupported_record }
                         completed = true
+                        if ticket.finished != true {
+                            ticket.finished = true
+                            try journal.save(ticket, reserve: false)
+                        }
                         guard reason == "success" else { return report("task_failed",9) }
                         return report("result",0,text: try ticket.answer(r))
                     }
                     guard ["pending","active","running","queued","paused","working"].contains(r.state)
                     else { throw Failure.unsupported_record }
+                    guard ticket.finished != true else { throw Failure.store_changed }
+                    completed = false
+                    if ticket.finished == nil {
+                        ticket.finished = false
+                        try journal.save(ticket, reserve: false)
+                    }
                     if mode == "send" { return report("accepted",0) }
                     if mode == "result" { return report("pending",9) }
                 } else {
                     if ticket.task != nil { throw Failure.store_changed }
+                    accepted = false
+                    completed = false
                     if ticket.stage == .withheld { return report("withheld",5) }
                     if mode == "result" { return report("unconfirmed",9) }
                 }

@@ -13,6 +13,8 @@ struct Ticket: Codable {
     var stage = Stage.armed
     var task: Int64?
     var submission: UUID?
+    // Last confirmed terminal state. Optional for receipts from earlier builds.
+    var finished: Bool?
 
     static func tag(_ id: String) -> String { "[Bridge \(id)] " }
     var tag: String { Self.tag(id) }
@@ -35,11 +37,17 @@ struct Ticket: Codable {
               title.count > start.count + end.count else { throw Failure.invalid_reply }
         let body = String(title.dropFirst(start.count).dropLast(end.count))
         let input = String(record.request.dropFirst(prefix.count).dropLast(instruction.count))
+        // An answer may be a choice or a literal quoted in the task. Reject the
+        // entire echoed task (including whitespace changes) and nested envelopes.
+        func normalized(_ value: String) -> String {
+            value.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").lowercased()
+        }
         guard body == body.trimmingCharacters(in: .whitespacesAndNewlines),
               (try? message(Data(body.utf8))) == body,
-              !body.contains(start), !body.contains(end), !body.contains(id),
-              !input.isEmpty, !body.localizedCaseInsensitiveContains(input),
-              !input.localizedCaseInsensitiveContains(body),
+              !body.contains(start), !body.contains(end), !body.localizedCaseInsensitiveContains(id),
+              !body.localizedCaseInsensitiveContains("[Bridge "),
+              body.range(of: "B[0-9A-F]{8}:.*:[0-9A-F]{8}",options:[.regularExpression,.caseInsensitive]) == nil,
+              !input.isEmpty, !normalized(body).contains(normalized(input)),
               !body.localizedCaseInsensitiveContains("set the final task title")
         else { throw Failure.invalid_reply }
         return body

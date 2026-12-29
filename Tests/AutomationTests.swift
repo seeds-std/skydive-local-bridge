@@ -13,7 +13,8 @@ private final class Fixture {
     var journal: URL { root.appendingPathComponent("receipts") }
     var original = ""
     var onWait: (() -> Void)?
-    let input = "Add 246 and 137. Return the answer prefixed by PICO-"
+    var input = "Add 246 and 137. Return the answer prefixed by PICO-"
+    var expectedAnswer = "PICO-383"
 
     init() throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -63,7 +64,7 @@ private final class Fixture {
                      "line \(line) expected \(code), got \(report.code), presses \(ui.presses)")
         precondition(!report.retry && report.ok == (rc == 0))
         if code == "result" {
-            precondition(report.text == "PICO-383" && report.completed == true && report.accepted == true
+            precondition(report.text == expectedAnswer && report.completed == true && report.accepted == true
                          && report.sendAttempted == (presses + ui.returns == 1) && report.source == "skydive_task_title")
         } else {
             precondition(report.text == nil)
@@ -73,6 +74,41 @@ private final class Fixture {
 }
 
 func testAutomation() throws {
+    func unknown(_ report: Report) {
+        precondition(report.sendAttempted == nil && report.accepted == nil && report.completed == nil)
+    }
+    for (question,answer) in [("A/B","A"),("OKとだけ","OK"),("「はい」と答えて","はい"),
+                              ("Return 0 or 1","0"),("Blue or green?","green")] {
+        let f = try Fixture()
+        f.input = question
+        f.expectedAnswer = answer
+        f.ui.send = { [unowned f] in f.put($0,body:answer) }
+        f.expect("run","result",1)
+        f.expect("result","result",1)
+        let duplicate = f.expect("send","duplicate_id",1)
+        precondition(duplicate.sendAttempted == true && duplicate.accepted == true && duplicate.completed == true)
+        f.sql("PRAGMA user_version=6")
+        let unavailable = f.expect("result","unsupported_schema",1)
+        precondition(unavailable.sendAttempted == true && unavailable.accepted == true && unavailable.completed == true)
+    }
+    for echo in ["A/B","You asked: A/B","[Bridge other] Task: A","B1234ABCD:A:AB123456"] {
+        let f = try Fixture()
+        f.input = "A/B"
+        f.ui.send = { [unowned f] in f.put($0,body:echo) }
+        f.expect("run","invalid_reply",1)
+    }
+    do {
+        let f = try Fixture()
+        unknown(f.expect("result","unknown_id",0))
+        unknown(f.expect("wait","unknown_id",0))
+        f.expect("run","result",1)
+        let journal = try Journal(directory:f.journal)
+        withExtendedLifetime(journal) {
+            unknown(f.expect("result","busy",1))
+            unknown(f.expect("wait","busy",1))
+            unknown(f.expect("send","busy",1))
+        }
+    }
     do {
         let f = try Fixture()
         f.ui.afterWrite = { $0.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
@@ -134,6 +170,8 @@ func testAutomation() throws {
         let r = f.expect("send","accepted",1)
         precondition(r.sendAttempted == true && r.accepted == true && r.completed == false)
         f.expect("result","pending",1)
+        let duplicate = f.expect("run","duplicate_id",1)
+        precondition(duplicate.sendAttempted == true && duplicate.accepted == true && duplicate.completed == false)
         f.onWait = { [unowned f] in f.put(f.original) }
         f.expect("wait","result",1)
     }
@@ -143,7 +181,8 @@ func testAutomation() throws {
         let r = f.expect("run","timeout",1)
         precondition(r.sendAttempted == true && r.accepted == false)
         f.expect("result","unconfirmed",1)
-        f.expect("run","duplicate_id",1)
+        let duplicate = f.expect("run","duplicate_id",1)
+        precondition(duplicate.sendAttempted == true && duplicate.accepted == nil && duplicate.completed == nil)
         f.expect("send","other_request",1,key: UUID().uuidString)
         f.put(f.original)
         f.expect("result","result",1)
@@ -164,9 +203,9 @@ func testAutomation() throws {
             try journal.save(ticket, reserve: true)
             _ = withExtendedLifetime(journal) { f.expect("send","busy",0) }
         }
-        let unknown = f.expect("result","unconfirmed",0)
-        precondition(unknown.sendAttempted == nil)
-        f.expect("send","duplicate_id",0)
+        let uncertain = f.expect("result","unconfirmed",0)
+        precondition(uncertain.sendAttempted == nil)
+        unknown(f.expect("send","duplicate_id",0))
         f.expect("run","other_request",0,key:UUID().uuidString)
         f.put(request,body:"You asked: \(f.input)")
         f.expect("result","invalid_reply",0)
@@ -293,7 +332,8 @@ func testAutomation() throws {
         // An exact draft submitted manually may produce a result, but never a CLI click.
         f.put(f.ui.labels[5]![kAXValueAttribute]!)
         f.expect("result","result",0)
-        f.expect("run","duplicate_id",0)
+        let manual = f.expect("run","duplicate_id",0)
+        precondition(manual.sendAttempted == false && manual.accepted == true && manual.completed == true)
     }
     do {
         let f = try Fixture()
@@ -322,7 +362,7 @@ func testAutomation() throws {
     do {
         let f = try Fixture()
         f.put("[Bridge \(f.id)] old")
-        f.expect("run","duplicate_id",0)
+        unknown(f.expect("run","duplicate_id",0))
         f.put("old")
         f.ui.send = { [unowned f] s in f.put("different request",key:2) }
         f.expect("run","timeout",1)
