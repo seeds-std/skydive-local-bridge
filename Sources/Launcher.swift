@@ -130,15 +130,48 @@ func launcher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, waiting: Bool = fal
         return result
     }
     var composers: [(D.Item,[D.Item])] = []
-    for item in try nodes(w) where d.text(item,kAXRoleAttribute) == kAXGroupRole {
+    var outside: [D.Item] = []
+    for item in try nodes(w) {
+        guard d.text(item,kAXRoleAttribute) == kAXGroupRole else {
+            outside.append(item)
+            continue
+        }
         let items = try controls(item)
         if items.contains(where: { d.text($0,kAXRoleAttribute) == kAXScrollAreaRole }) {
             composers.append((item,items))
+        } else {
+            outside += items
         }
     }
     guard composers.count == 1, let (group,contents) = composers.first else { throw Failure.launcher_group }
     let scroll = try one(contents,kAXScrollAreaRole, .launcher_scroll)
-    let field = try one(controls(scroll),kAXTextAreaRole, .launcher_editor)
+    let scrollContents = try controls(scroll)
+    let field = try one(scrollContents,kAXTextAreaRole, .launcher_editor)
+    for item in scrollContents where item != field {
+        if d.text(item,kAXRoleAttribute) == kAXScrollBarRole {
+            for part in try nodes(item) {
+                let role = d.text(part,kAXRoleAttribute)
+                let arrows = [kAXIncrementArrowSubrole,kAXDecrementArrowSubrole,
+                              kAXIncrementPageSubrole,kAXDecrementPageSubrole]
+                guard role == kAXValueIndicatorRole ||
+                      (role == kAXButtonRole && arrows.contains(d.text(part,kAXSubroleAttribute) ?? ""))
+                else { throw Failure.launcher_hierarchy }
+            }
+        } else {
+            outside.append(item)
+        }
+    }
+    // A second editor, action, progress indicator or unknown container elsewhere
+    // in the same window invalidates even an otherwise exact composer match.
+    for item in outside {
+        switch d.text(item,kAXRoleAttribute) {
+        case kAXStaticTextRole: continue
+        case kAXUnknownRole where d.inert(item): continue
+        case kAXProgressIndicatorRole, kAXBusyIndicatorRole: throw Failure.launcher_progress
+        case kAXTextAreaRole, kAXTextFieldRole: throw Failure.launcher_other_input
+        default: throw Failure.launcher_hierarchy
+        }
+    }
     guard d.element(field,kAXWindowAttribute) == w else { throw Failure.editor_window }
     guard d.text(field,kAXDescriptionAttribute) == "Instructions" else { throw Failure.editor_description }
     guard d.text(field,kAXPlaceholderValueAttribute) == "Control computer" else { throw Failure.editor_placeholder }

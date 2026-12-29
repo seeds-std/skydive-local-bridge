@@ -181,6 +181,35 @@ func testAutomation() throws {
         f.ui.decorative = true
         f.expect("run","result",1)
     }
+    for parent in [2,4,10] {
+        for (role, expected) in [(kAXProgressIndicatorRole,"launcher_progress"),
+                                 (kAXBusyIndicatorRole,"launcher_progress"),
+                                 (kAXTextFieldRole,"launcher_other_input"),
+                                 (kAXButtonRole,"launcher_hierarchy")] {
+            let f = try Fixture()
+            f.ui.tree[2]?.append(10)
+            f.ui.tree[10] = []
+            f.ui.labels[10] = [kAXRoleAttribute:kAXGroupRole]
+            f.ui.links[10] = [kAXParentAttribute:2]
+            f.ui.tree[parent]?.append(11)
+            f.ui.labels[11] = [kAXRoleAttribute:role]
+            f.ui.links[11] = [kAXParentAttribute:parent]
+            f.expect("run",expected,0)
+            precondition(f.ui.writes == 0)
+        }
+    }
+    do {
+        let f = try Fixture()
+        f.ui.beforeInspection = { ui in
+            if ui.inspections == 5 {
+                ui.tree[2]?.append(10)
+                ui.labels[10] = [kAXRoleAttribute:kAXProgressIndicatorRole]
+                ui.links[10] = [kAXParentAttribute:2]
+            }
+        }
+        f.expect("run","launcher_progress",0)
+        f.expect("result","withheld",0)
+    }
     for change in 0...4 {
         let f = try Fixture()
         f.ui.afterWrite = { ui in
