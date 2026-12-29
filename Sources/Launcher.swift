@@ -69,6 +69,9 @@ protocol Controls: Desktop {
     func focus(_ field: Item) -> Bool
     func insert(_ field: Item, _ value: String) -> Bool
     func visible(_ pid: pid_t) -> Bool
+    func checkActivationSession(since: Double) throws
+    func requestActivation(_ process: ProcessStamp, since: Double) throws
+    func systemAppMatches(_ pid: pid_t) -> Bool
     func press(_ button: Item) -> Bool
     func processStamp(_ pid: pid_t) throws -> ProcessStamp
     func readFocus() -> FocusRead<Item>
@@ -412,7 +415,19 @@ func verifySend<D: Controls>(_ d: D, _ ui: Launcher<D.Item>) throws {
     else { throw Failure.send_unavailable }
 }
 
-// Called once before any mutation. Only the first system-wide read can be
+// Metadata only. Do not bring an ambiguous launcher or an existing draft forward.
+func activationCandidate<D: Controls>(_ d: D, process: ProcessStamp, trace: LayoutTrace) throws -> Launcher<D.Item> {
+    let ui = try inspectLauncher(d,pid:process.pid,filled:false,waiting:false,trace:trace)
+    let app = d.application(process.pid)
+    guard d.element(app,kAXFocusedWindowAttribute) == ui.target.window,
+          d.element(app,kAXFocusedUIElementAttribute) == ui.target.field,
+          d.flag(ui.target.field,kAXFocusedAttribute) == true else { throw Failure.keyboard_focus }
+    guard let count = d.characterCount(ui.target.field), count >= 0 else { throw Failure.unreadable }
+    guard count == 0 else { throw Failure.not_empty }
+    return ui
+}
+
+// Called once before editing. Only the first system-wide read can be
 // inconclusive due to AX messaging. Every later observation must be an exact hit.
 func initialLauncher<D: Controls>(_ d: D, process: ProcessStamp, requireKeyboard: Bool,
                                   filled: Bool = false, waiting: Bool = false, trace: LayoutTrace? = nil,

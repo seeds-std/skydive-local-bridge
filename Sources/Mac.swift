@@ -89,6 +89,64 @@ struct Mac: Desktop {
         return ProcessStamp(pid: pid, launched: launched)
     }
 
+    // Only for explicit --activate. Never prompt, launch, unhide or select an input source.
+    func checkActivationSession(since: Double) throws {
+        guard trusted else { throw Failure.no_accessibility }
+        if #available(macOS 27.3, *) {
+            let options = [kAXTrustedCheckOptionTargetBundleIdentifier as String:Self.bundle,
+                           kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String:false] as CFDictionary
+            guard AXIsProcessTrustedWithOptions(options) else { throw Failure.no_accessibility }
+        }
+        var bits = SessionAttributeBits(rawValue:0)
+        guard Thread.isMainThread, SessionGetInfo(callerSecuritySession,nil,&bits) == errSecSuccess,
+              bits.contains(.sessionHasGraphicAccess), !bits.contains(.sessionIsRemote),
+              let session = CGSessionCopyCurrentDictionary() as? [String:Any],
+              (session[kCGSessionUserIDKey as String] as? NSNumber)?.uint32Value == getuid(),
+              session[kCGSessionOnConsoleKey as String] as? Bool == true,
+              session[kCGSessionLoginDoneKey as String] as? Bool == true,
+              CGDisplayIsActive(CGMainDisplayID()) != 0, CGDisplayIsAsleep(CGMainDisplayID()) == 0
+        else { throw Failure.session_unavailable }
+        // Additional veto when supplied by the session dictionary. Absence is
+        // never used as authorization to edit or as proof of keyboard focus.
+        if let lock = session["CGSSessionScreenIsLocked"], (lock as? Bool) != false {
+            throw Failure.session_unavailable
+        }
+        let elapsed = ProcessInfo.processInfo.systemUptime - since
+        let events: [CGEventType] = [.keyDown,.keyUp,.flagsChanged,.mouseMoved,.scrollWheel,
+            .leftMouseDown,.rightMouseDown,.otherMouseDown,.leftMouseUp,.rightMouseUp,.otherMouseUp,
+            .leftMouseDragged,.rightMouseDragged,.otherMouseDragged]
+        guard elapsed >= 0, !inputBlockers().contains(.user_active),
+              !CGEventSource.buttonState(.combinedSessionState,button:.center),
+              events.allSatisfy({
+                  let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState,eventType:$0)
+                  return idle.isFinite && idle > 15 + elapsed
+              }) else { throw Failure.user_active }
+    }
+
+    func requestActivation(_ process: ProcessStamp, since: Double) throws {
+        guard let app = NSRunningApplication(processIdentifier:process.pid),
+              app.bundleIdentifier == Self.bundle, !app.isTerminated, !app.isHidden,
+              app.launchDate == process.launched, try signedPID() == process.pid
+        else { throw Failure.process_changed }
+        let wasFront = app.isActive
+        try checkActivationSession(since:since)
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.65
+        guard app.activate(options:[]) else { throw Failure.activation_failed }
+        // NSRunningApplication caches active state until the next run-loop turn.
+        while !wasFront && !app.isActive && ProcessInfo.processInfo.systemUptime < deadline {
+            RunLoop.current.run(until:Date(timeIntervalSinceNow:0.025))
+            try checkActivationSession(since:since)
+            guard !app.isTerminated, !app.isHidden, app.launchDate == process.launched
+            else { throw Failure.process_changed }
+        }
+        guard app.isActive, frontmost(process.pid), ProcessInfo.processInfo.systemUptime <= deadline
+        else { throw Failure.activation_failed }
+    }
+
+    func systemAppMatches(_ pid: pid_t) -> Bool {
+        element(AXUIElementCreateSystemWide(),kAXFocusedApplicationAttribute) == application(pid)
+    }
+
     func inputBlockers() -> [Failure] {
         // Accept only a plain keyboard layout, not an input method or conversion mode.
         var blockers: [Failure] = []

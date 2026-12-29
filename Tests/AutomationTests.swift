@@ -51,12 +51,14 @@ private final class Fixture {
 
     @discardableResult
     func expect(_ command: String, _ code: String, _ presses: Int, key: String? = nil, option: String? = nil,
+                activate: Bool = false,
                 line: UInt = #line) -> Report {
         var a = Automation(desktop: ui, store: { try Store(self.url) },
                            openJournal: { try Journal(directory: self.journal) })
         a.now = { self.time }
         a.pause = { self.time += 5; self.onWait?() }
-        let (report,rc) = a.handle([command] + (option.map { [$0] } ?? []) + [key ?? id],read: {
+        let flags = (activate ? ["--activate"] : []) + (option.map { [$0] } ?? [])
+        let (report,rc) = a.handle([command] + flags + [key ?? id],read: {
             precondition(["run","send","return-check"].contains(command))
             return Data(self.input.utf8)
         }, lock: { precondition(["run","send","return-check","release"].contains(command)) })
@@ -398,6 +400,7 @@ func testAutomation() throws {
     try testAuxiliaryPanel()
     try testInitialFocus()
     try testSendTransition()
+    try testActivation()
     try testObservedQuartet()
     try testWriteBoundary()
     try testRelease()
@@ -462,6 +465,136 @@ private func testSendTransition() throws {
     print("PASS: second observation Send transition, 2 single dispatches and \(codes.count) denials")
 }
 
+private func testActivation() throws {
+    let a = "--activate", r = "--return"
+    do {
+        let f = try Fixture()
+        let id = f.id
+        let invalid = [["run",a],["run",a,r],["run",a,"bad"],["run",a,a,id],["send",a,r,r,id],
+                       ["send",id,a],["result",a,id],["wait",a,id],["return-check",a,id],
+                       ["run",a,"--return-existing",id],["release",a,id],["run",a,"--other",id]]
+        let automation = Automation(desktop:f.ui,store:{ fatalError() },openJournal:{ fatalError() })
+        for args in invalid {
+            let (report,exit) = automation.handle(args,read:{ fatalError() },lock:{ fatalError() })
+            precondition(exit == 2 && report.code == "usage" && report.id == nil)
+        }
+        precondition(f.ui.activations == 0 && f.ui.inspections == 0)
+    }
+    do {
+        let f = try Fixture()
+        var steps: [String] = []
+        let automation = Automation(desktop:f.ui,store:{
+            steps.append("baseline")
+            return try Store(f.url)
+        },openJournal:{
+            steps.append("journal")
+            return try Journal(directory:f.journal)
+        })
+        f.ui.front = false
+        f.ui.onActivation = { ui in
+            precondition(steps == ["lock","journal","baseline","baseline"])
+            precondition(ui.reads == 0 && ui.focusReads == 0)
+            steps.append("activate")
+        }
+        f.ui.afterWrite = { $0.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
+        let (report,exit) = automation.handle(["send",r,a,f.id],read:{ Data(f.input.utf8) },
+                                              lock:{ steps.append("lock") })
+        precondition(report.code == "result" && exit == 0 && f.ui.activations == 1 && f.ui.returns == 1)
+        f.expect("result","result",0)
+        f.expect("send","duplicate_id",0,activate:true)
+        precondition(f.ui.activations == 1 && f.ui.focusRequests == 0)
+    }
+    var blocked = 0
+    func refuse(_ code: String, calls: Int = 0, change: (Fixture) throws -> Void) throws {
+        let f = try Fixture()
+        f.ui.front = false
+        try change(f)
+        f.expect("run",code,0,option:r,activate:true)
+        precondition(f.ui.activations == calls && f.ui.focusRequests == 0 && f.ui.writes == 0 && f.ui.returns == 0)
+        blocked += 1
+    }
+    try refuse("no_accessibility") { $0.ui.trusted = false }
+    try refuse("multiple_instances") { $0.ui.processFailure = .multiple_instances }
+    try refuse("unverified_app") { $0.ui.processFailure = .unverified_app }
+    try refuse("process_changed") { $0.ui.active = false }
+    try refuse("session_unavailable") { $0.ui.sessionError = .session_unavailable }
+    try refuse("user_active") { $0.ui.inputFailures = [.user_active] }
+    try refuse("not_empty") { $0.ui.characters = 1 }
+    try refuse("unreadable") { $0.ui.characters = nil }
+    try refuse("keyboard_focus") { $0.ui.links[1]?[kAXFocusedUIElementAttribute] = 7 }
+    try refuse("system_panel_unknown") { $0.ui.installPanel(); $0.ui.actionMap[91] = [kAXPressAction] }
+    try refuse("busy") { $0.sql("INSERT INTO pending VALUES('test')") }
+    try refuse("duplicate_id") { $0.put(Ticket.tag($0.id) + "other") }
+    try refuse("duplicate_id") { f in
+        var old = Ticket(id:f.id,base:try Store(f.url).baseline(),stage:.withheld)
+        _ = try old.wrap("different")
+        try Journal(directory:f.journal).save(old,reserve:false)
+    }
+    try refuse("other_request") { f in
+        let pending = Ticket(id:UUID().uuidString,base:try Store(f.url).baseline())
+        try Journal(directory:f.journal).save(pending,reserve:true)
+    }
+    func after(_ code: String, _ change: @escaping (Fake) throws -> Void) throws {
+        try refuse(code,calls:1) { $0.ui.onActivation = change }
+    }
+    try after("activation_failed") { _ in throw Failure.activation_failed }
+    try after("not_frontmost") { $0.front = false }
+    try after("user_active") { $0.inputFailures = [.user_active] }
+    try after("input_method") { $0.inputFailures = [.input_method] }
+    try after("session_unavailable") { $0.sessionError = .session_unavailable }
+    try after("no_accessibility") { $0.trusted = false }
+    try after("process_changed") { $0.reportedPID = 43 }
+    try after("process_changed") { $0.launched.addTimeInterval(1) }
+    try after("multiple_instances") { $0.processFailure = .multiple_instances }
+    try after("target_changed") { $0.tree[3] = [7,4,8] }
+    try after("not_empty") { $0.characters = 1 }
+    try after("keyboard_focus") { $0.systemAppOK = false }
+    try after("keyboard_focus") { $0.keyboard = 7 }
+    try after("keyboard_focus") { $0.focusSequence = [.cannotComplete,.cannotComplete,.focused(5)] }
+    try after("keyboard_focus") { $0.focusSequence = [.focused(5),.cannotComplete,.focused(5)] }
+    try refuse("target_changed",calls:1) { f in
+        f.ui.onActivation = { [unowned f] _ in f.put("parallel",key:7) }
+    }
+    try refuse("user_active",calls:1) { f in
+        f.ui.returnGuard = { [unowned f] phase in
+            if phase == 2 { f.ui.sessionError = .user_active }
+        }
+    }
+    try refuse("keyboard_focus",calls:1) { f in
+        f.ui.returnGuard = { [unowned f] phase in
+            if phase == 2 { f.ui.systemAppOK = false }
+        }
+    }
+    try refuse("not_empty",calls:1) { f in
+        f.ui.onSystemAppCheck = { ui in
+            if ui.returnChecks == 2 { ui.characters = 1 }
+        }
+    }
+    do {
+        let f = try Fixture()
+        f.ui.afterWrite = { $0.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
+        f.ui.onSystemAppCheck = { ui in
+            if ui.returnChecks == 4 { ui.characters = 0 }
+        }
+        f.expect("run","target_changed",0,option:r,activate:true)
+        precondition(f.ui.writes == 1 && f.ui.activations == 1 && f.ui.returns == 0)
+        blocked += 1
+    }
+    for phase in 1...4 {
+        let f = try Fixture()
+        f.ui.installPanel()
+        f.ui.afterWrite = { $0.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
+        f.ui.returnGuard = { [unowned f] n in
+            if n == phase { f.ui.focusSequence = [.cannotComplete,.focused(5)] }
+        }
+        f.expect("run","keyboard_focus",0,option:r,activate:true)
+        precondition(f.ui.writes == (phase <= 2 ? 0 : 1) && f.ui.returns == 0 && f.ui.focusSequence.count == 1)
+        precondition(f.ui.activations == 1 && f.ui.focusRequests == 0)
+        blocked += 1
+    }
+    print("PASS: explicit activation ordering and ID, 12 malformed invocations, \(blocked) safety stops")
+}
+
 private func testObservedQuartet() throws {
     func installLeaves(_ d: Fake, start: Int) {
         d.tree[10] = Array(start...start+3) + [15,3]
@@ -498,8 +631,12 @@ private func testObservedQuartet() throws {
         installLeaves(d,start:11)
         return f
     }
-    for useReturn in [false,true] {
+    for scenario in 0..<6 {
+        let useReturn = scenario % 2 == 1
+        let activate = scenario >= 2
         let f = try fixture()
+        f.ui.front = scenario < 2 || scenario >= 4
+        if activate { f.ui.focusSequence = [.cannotComplete,.focused(5),.focused(5)] }
         f.ui.afterWrite = { d in
             installLeaves(d,start:21)
             if useReturn || d.observations == 1 { d.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
@@ -507,12 +644,14 @@ private func testObservedQuartet() throws {
         }
         let option = useReturn ? "--return" : nil
         let presses = useReturn ? 0 : 1
-        f.expect("run","result",presses,option:option)
+        f.expect("run","result",presses,option:option,activate:activate)
         f.expect("result","result",presses)
-        f.expect("run","duplicate_id",presses,option:option)
+        f.expect("run","duplicate_id",presses,option:option,activate:activate)
         f.expect("send","duplicate_id",presses,option:useReturn ? nil : "--return")
         let saved = try Journal(directory:f.journal).lookup(f.id)
         precondition(f.ui.writes == 1 && f.ui.returns + f.ui.presses == 1 && saved?.stage == .attempted)
+        precondition(f.ui.activations == (activate ? 1 : 0) && f.ui.focusRequests == (activate || useReturn ? 0 : 1))
+        if activate && useReturn { precondition(f.ui.focusReads == 24) }
     }
     var denied = 0
     func stop(_ code: String = "launcher_unknown", _ change: (Fake) -> Void) throws {
@@ -602,7 +741,7 @@ private func testObservedQuartet() throws {
         precondition(checks == 2 && r.sendAttempted == false && f.ui.returns == 0 && f.ui.writes == 1)
         denied += 1
     }
-    print("PASS: four observed leaves, panel and legacy ID, 2 single dispatches, \(denied) denials including 8 late button changes")
+    print("PASS: four observed leaves, panel and legacy ID, 6 single dispatches, \(denied) denials including 8 late button changes")
 }
 
 private func testWriteBoundary() throws {

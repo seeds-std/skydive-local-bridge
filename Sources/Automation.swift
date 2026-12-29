@@ -12,6 +12,23 @@ struct Automation<D: Controls> {
         guard try desktop.processStamp(process.pid) == process else { throw Failure.process_changed }
     }
 
+    private func verifyActivation(_ process: ProcessStamp, since: Double, front: Bool) throws {
+        guard desktop.trusted else { throw Failure.no_accessibility }
+        guard try desktop.signedPID() == process.pid, desktop.visible(process.pid)
+        else { throw Failure.process_changed }
+        try verify(process)
+        try desktop.checkActivationSession(since:since)
+        guard !desktop.inputBlockers().contains(.user_active) else { throw Failure.user_active }
+        if front && !desktop.frontmost(process.pid) { throw Failure.not_frontmost }
+    }
+
+    private func requireActivated(_ process: ProcessStamp, since: Double) throws {
+        try verifyActivation(process,since:since,front:true)
+        guard desktop.systemAppMatches(process.pid) else { throw Failure.keyboard_focus }
+        let blockers = desktop.inputBlockers()
+        guard blockers.isEmpty else { throw ReturnBlocked(reasons:blockers) }
+    }
+
     private func checkBaseline(_ ticket: Ticket, trace: LayoutTrace) throws {
         do {
             guard try store().baseline(excluding:ticket.id) == ticket.base else { throw Failure.target_changed }
@@ -85,7 +102,7 @@ struct Automation<D: Controls> {
         throw Failure.send_unavailable
     }
 
-    func handle(_ args: [String], read: () throws -> Data, lock: () throws -> Void) -> (Report, Int32) {
+    func handle(_ arguments: [String], read: () throws -> Data, lock: () throws -> Void) -> (Report, Int32) {
         let trace = LayoutTrace()
         var id: String?
         // An inaccessible receipt is not evidence that an ID was never sent.
@@ -107,6 +124,19 @@ struct Automation<D: Controls> {
         }
 
         do {
+            var args = arguments
+            let activate = args.contains("--activate")
+            if activate {
+#if EDIT_PROBE
+                throw Failure.usage
+#else
+                let flags = Array(args.dropFirst().dropLast())
+                guard args.first == "run" || args.first == "send",
+                      flags == ["--activate"] || flags == ["--activate","--return"] || flags == ["--return","--activate"],
+                      let last = args.last, UUID(uuidString:last) != nil else { throw Failure.usage }
+                args.removeAll { $0 == "--activate" }
+#endif
+            }
             if args == ["id"] { return (Report(ok: true, code: "id", id: UUID().uuidString),0) }
             if args == ["store-check"] {
                 _ = try store().baseline()
@@ -163,6 +193,7 @@ struct Automation<D: Controls> {
                 ticket = prior ?? Ticket(id: key, base: base, process: process)
                 let request = try ticket.wrap(input)
                 if let prior, prior.base != base || prior.hash != ticket.hash { throw Failure.duplicate_id }
+                let activationStart = activate ? now() : nil
                 let initial: Launcher<D.Item>
                 let reference: Launcher<D.Item>
                 let sendDeadline: Double
@@ -177,7 +208,20 @@ struct Automation<D: Controls> {
                 sendDeadline = now() + 3
                 remaining = 12
 #else
-                initial = try initialLauncher(desktop,process:process,requireKeyboard:useReturn,trace:trace)
+                var candidate: Launcher<D.Item>?
+                if let since = activationStart {
+                    try verifyActivation(process,since:since,front:false)
+                    candidate = try activationCandidate(desktop,process:process,trace:trace)
+                    try checkBaseline(ticket,trace:trace)
+                    try verifyActivation(process,since:since,front:false)
+                    try desktop.requestActivation(process,since:since)
+                    try verifyActivation(process,since:since,front:true)
+                }
+                initial = try initialLauncher(desktop,process:process,requireKeyboard:useReturn || activate,trace:trace)
+                if let since = activationStart {
+                    guard let candidate, initial.matches(candidate,trace:trace) else { throw Failure.target_changed }
+                    try requireActivated(process,since:since)
+                }
                 if existing {
                     guard let prior, prior.id == key, prior.submission == nil else { throw Failure.unknown_id }
                     try validateField(desktop,initial,request,trace:trace)
@@ -189,7 +233,7 @@ struct Automation<D: Controls> {
                     try verify(process)
                     if useReturn {
                         _ = try checkedReturn(initial,request:"",process:process,ticket:ticket,trace:trace)
-                    } else if !desktop.focus(initial.target.field) { throw Failure.editor_disabled }
+                    } else if !activate && !desktop.focus(initial.target.field) { throw Failure.editor_disabled }
                     try checkBaseline(ticket,trace:trace)
                     guard try launcher(desktop,pid:pid,filled:false,trace:trace).matches(initial,trace:trace),
                           desktop.flag(initial.target.field,kAXFocusedAttribute) == true else { throw Failure.target_changed }
@@ -201,6 +245,11 @@ struct Automation<D: Controls> {
                         _ = try checkedReturn(initial,request:"",process:process,ticket:ticket,trace:trace)
                     } else {
                         try validateObservation(initial,request:"",process:process,ticket:ticket,trace:trace)
+                    }
+                    if let since = activationStart {
+                        try requireActivated(process,since:since)
+                        try verifyKeyboard(desktop,initial)
+                        try validateField(desktop,initial,"",trace:trace)
                     }
                     guard desktop.insert(initial.target.field, request) else { throw Failure.write_uncertain }
                     sendDeadline = now() + 3
@@ -247,6 +296,11 @@ struct Automation<D: Controls> {
                         action = { desktop.press(filled.button) }
                     }
                     try verify(process)
+                    if let since = activationStart {
+                        try requireActivated(process,since:since)
+                        try verifyKeyboard(desktop,filled)
+                        try validateField(desktop,filled,request,trace:trace)
+                    }
                     if !useReturn { try verifySend(desktop,filled) }
                 } catch {
                     ticket.stage = .withheld

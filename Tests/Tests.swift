@@ -6,6 +6,7 @@ import Security
 final class Fake: Controls {
     var trusted = true
     var processFailure: Failure?
+    var reportedPID: pid_t = 42
     var active = true
     var front = true
     var foreign: Int?
@@ -40,6 +41,26 @@ final class Fake: Controls {
     var setters: [Int:[String:AXFact]] = [:]
     var focusReads = 0
     var focusSequence: [FocusRead<Int>] = []
+    var activations = 0, focusRequests = 0, sessionChecks = 0
+    var sessionError: Failure?
+    var onActivation: ((Fake) throws -> Void)?
+    var onSystemAppCheck: ((Fake) -> Void)?
+    var systemAppOK = true
+    func checkActivationSession(since: Double) throws {
+        sessionChecks += 1
+        if let sessionError { throw sessionError }
+    }
+    func requestActivation(_ process: ProcessStamp, since: Double) throws {
+        precondition(activations == 0 && focusReads == 0 && writes == 0 && focusRequests == 0)
+        precondition(process.pid == 42 && process.launched == launched && sessionChecks >= 2)
+        activations += 1
+        front = true
+        try onActivation?(self)
+    }
+    func systemAppMatches(_ pid: pid_t) -> Bool {
+        onSystemAppCheck?(self)
+        return pid == 42 && systemAppOK
+    }
     func readFocus() -> FocusRead<Int> {
         focusReads += 1
         if !focusSequence.isEmpty { return focusSequence.removeFirst() }
@@ -77,6 +98,7 @@ final class Fake: Controls {
         guard try processStamp(ui.target.pid) == process else { throw Failure.process_changed }
         returnChecks += 1
         try returnGuard?(returnChecks)
+        if activations > 0 && systemFocus() != ui.target.field { throw Failure.keyboard_focus }
         return {
             precondition(ui.target.pid == 42 && ui.target.field == 5 && self.returns == 0)
             self.returns += 1
@@ -103,7 +125,7 @@ final class Fake: Controls {
     func editorEnabled(_ item: Int) -> Bool { flag(item,kAXEnabledAttribute) == true }
     var observations = 0
     func settle() { observations += 1; afterWrite?(self) }
-    func focus(_ field: Int) -> Bool { field == 5 }
+    func focus(_ field: Int) -> Bool { focusRequests += 1; return field == 5 }
     func insert(_ field: Int, _ value: String) -> Bool { setValue(field,value) }
     func press(_ button: Int) -> Bool {
         precondition(button == 7 && presses == 0)
@@ -115,7 +137,7 @@ final class Fake: Controls {
         inspections += 1
         beforeInspection?(self)
         if let failure = processFailure { throw failure }
-        return 42
+        return reportedPID
     }
     func frontmost(_ pid: pid_t) -> Bool { active && front }
     func application(_ pid: pid_t) -> Int { 1 }
