@@ -398,6 +398,7 @@ func testAutomation() throws {
     try testAuxiliaryPanel()
     try testInitialFocus()
     try testSendTransition()
+    try testObservedQuartet()
     try testWriteBoundary()
     try testRelease()
     print("PASS: automatic submissions and rechecks with synthetic controls and SQLite")
@@ -459,6 +460,149 @@ private func testSendTransition() throws {
         precondition(f.ui.returns == 0 && f.ui.writes == 1 && stopped.sendAttempted == false)
     }
     print("PASS: second observation Send transition, 2 single dispatches and \(codes.count) denials")
+}
+
+private func testObservedQuartet() throws {
+    func installLeaves(_ d: Fake, start: Int) {
+        d.tree[10] = Array(start...start+3) + [15,3]
+        for i in start...start+3 {
+            d.tree[i] = []
+            d.labels[i] = [kAXRoleAttribute:kAXUnknownRole]
+            d.links[i] = [kAXParentAttribute:10,kAXWindowAttribute:2]
+            d.actionMap[i] = []
+            d.facts[i] = [kAXEnabledAttribute:.flag(true),kAXFocusedAttribute:.noValue,
+                          kAXDefaultButtonAttribute:.noValue,kAXCancelButtonAttribute:.noValue,
+                          kAXFocusedUIElementAttribute:.noValue,kAXLinkedUIElementsAttribute:.noValue]
+            d.setters[i] = [kAXValueAttribute:.flag(false),kAXFocusedAttribute:.flag(false),
+                            kAXSelectedTextAttribute:.flag(false),kAXSelectedTextRangeAttribute:.flag(false),
+                            kAXSelectedTextRangesAttribute:.flag(false)]
+        }
+    }
+    func fixture() throws -> Fixture {
+        let f = try Fixture()
+        var old = Ticket(id:f.id,base:try Store(f.url).baseline(),stage:.withheld)
+        _ = try old.wrap(f.input)
+        try Journal(directory:f.journal).save(old,reserve:false)
+        let d = f.ui
+        d.installPanel()
+        d.facts[91]?[kAXSubroleAttribute] = .hostingView
+        d.tree[2] = [9,10]
+        d.tree[9] = []; d.tree[15] = []
+        d.links[3]?[kAXParentAttribute] = 10
+        d.actionMap[3] = []
+        for i in [9,10,15] {
+            d.labels[i] = [kAXRoleAttribute:kAXGroupRole]
+            d.links[i] = [kAXParentAttribute:i == 15 ? 10 : 2,kAXWindowAttribute:2]
+            d.actionMap[i] = []
+        }
+        installLeaves(d,start:11)
+        return f
+    }
+    for useReturn in [false,true] {
+        let f = try fixture()
+        f.ui.afterWrite = { d in
+            installLeaves(d,start:21)
+            if useReturn || d.observations == 1 { d.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
+            else { d.labels[7]?[kAXDescriptionAttribute] = "Send" }
+        }
+        let option = useReturn ? "--return" : nil
+        let presses = useReturn ? 0 : 1
+        f.expect("run","result",presses,option:option)
+        f.expect("result","result",presses)
+        f.expect("run","duplicate_id",presses,option:option)
+        f.expect("send","duplicate_id",presses,option:useReturn ? nil : "--return")
+        let saved = try Journal(directory:f.journal).lookup(f.id)
+        precondition(f.ui.writes == 1 && f.ui.returns + f.ui.presses == 1 && saved?.stage == .attempted)
+    }
+    var denied = 0
+    func stop(_ code: String = "launcher_unknown", _ change: (Fake) -> Void) throws {
+        let f = try fixture()
+        change(f.ui)
+        f.expect("run",code,0,option:"--return")
+        precondition(f.ui.writes == 0 && f.ui.returns == 0)
+        denied += 1
+    }
+    for fact in [AXFact.flag(false),.unsupported,.noValue,.present,.failed] {
+        try stop { $0.facts[14]?[kAXEnabledAttribute] = fact }
+    }
+    for fact in [AXFact.flag(false),.flag(true),.unsupported,.present,.failed] {
+        try stop { $0.facts[14]?[kAXFocusedAttribute] = fact }
+    }
+    for key in [kAXValueAttribute,kAXFocusedAttribute,kAXSelectedTextAttribute,
+                kAXSelectedTextRangeAttribute,kAXSelectedTextRangesAttribute] {
+        for fact in [AXFact.flag(true),.unsupported,.noValue,.failed,.present] {
+            try stop { $0.setters[13]?[key] = fact }
+        }
+    }
+    for key in [kAXDefaultButtonAttribute,kAXCancelButtonAttribute,kAXFocusedUIElementAttribute,kAXLinkedUIElementsAttribute] {
+        for fact in [AXFact.present,.unsupported,.failed,.flag(false)] {
+            try stop { $0.facts[12]?[key] = fact }
+        }
+    }
+    try stop { $0.tree[11] = nil }
+    try stop { $0.tree[11] = [16] }
+    try stop { $0.actionMap[11] = nil }
+    try stop { $0.actionMap[11] = [kAXPressAction] }
+    try stop { $0.actionMap[3] = [kAXPressAction] }
+    try stop { $0.actionMap[10] = nil }
+    try stop { $0.labels[11]?[kAXRoleAttribute] = kAXStaticTextRole }
+    try stop { $0.links[11]?[kAXWindowAttribute] = 90 }
+    try stop { $0.tree[10]?.removeFirst() }
+    try stop { $0.tree[2] = [10] }
+    try stop { $0.tree[10]?.removeFirst(); $0.tree[3]?.append(11); $0.links[11]?[kAXParentAttribute] = 3 }
+    try stop("launcher_hierarchy") { $0.foreign = 11 }
+    try stop("launcher_hierarchy") { $0.links[11]?[kAXParentAttribute] = 3 }
+    for option in [nil,"--return"] {
+        let f = try fixture()
+        f.ui.focusSequence = [.cannotComplete,.cannotComplete,.focused(5)]
+        let r = f.expect("run","keyboard_focus",0,option:option)
+        precondition(f.ui.focusReads == 2 && f.ui.writes == 0 && f.ui.returns == 0)
+        precondition(r.layout?.causes == [.focus,.readFailure])
+        denied += 1
+    }
+    try stop("keyboard_focus") { $0.keyboard = 7 }
+    try stop("system_panel_with_controls") { $0.facts[91]?[kAXDefaultButtonAttribute] = .present }
+    for i in 0...4 {
+        let f = try fixture()
+        f.ui.afterWrite = { d in
+            switch i {
+            case 0: d.tree[10]?.swapAt(0,1)
+            case 1: d.tree[10]?.swapAt(1,4)
+            case 2: for item in 11...14 { d.facts[item] = [:] }
+            case 3: if d.observations == 2 { installLeaves(d,start:21) }
+            default: if d.observations == 2 { d.facts[12]?[kAXFocusedAttribute] = .failed }
+            }
+        }
+        f.expect("run",["route_changed","route_changed","route_changed","layout_unstable","launcher_unknown"][i],0)
+        f.expect("result","withheld",0)
+        let old = try Journal(directory:f.journal).lookup(f.id)
+        precondition(old?.process == nil && f.ui.returns == 0 && f.ui.writes == 1)
+        denied += 1
+    }
+    for i in 0...7 {
+        let f = try fixture()
+        var checks = 0
+        f.ui.onInputCheck = { d in
+            guard d.observations == 2 else { return }
+            checks += 1
+            guard checks == 2 else { return } // Last validation before the DB read.
+            switch i {
+            case 0: d.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive"
+            case 1: d.flags[7]?[kAXEnabledAttribute] = false
+            case 2: d.flags[7]?[kAXEnabledAttribute] = nil
+            case 3: d.labels[7]?[kAXTitleAttribute] = "Stop Skydive"
+            case 4: d.failedButtonAttribute = kAXTitleAttribute
+            case 5: d.tree[3] = [4,16,8]
+            case 6: d.links[7]?[kAXWindowAttribute] = 90
+            default: d.labels[7]?[kAXRoleAttribute] = kAXUnknownRole
+            }
+        }
+        let r = f.expect("run","send_unavailable",0)
+        f.expect("result","withheld",0)
+        precondition(checks == 2 && r.sendAttempted == false && f.ui.returns == 0 && f.ui.writes == 1)
+        denied += 1
+    }
+    print("PASS: four observed leaves, panel and legacy ID, 2 single dispatches, \(denied) denials including 8 late button changes")
 }
 
 private func testWriteBoundary() throws {

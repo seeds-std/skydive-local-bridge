@@ -32,7 +32,9 @@ final class Fake: Controls {
     var returnGuard: ((Int) throws -> Void)?
     var keyboard: Int? = 5
     var inputFailures: [Failure] = []
-    func inputBlockers() -> [Failure] { inputFailures }
+    var onInputCheck: ((Fake) -> Void)?
+    func inputBlockers() -> [Failure] { onInputCheck?(self); return inputFailures }
+    var failedButtonAttribute: String?
     var actionMap: [Int:[String]] = [:]
     var facts: [Int:[String:AXFact]] = [:]
     var setters: [Int:[String:AXFact]] = [:]
@@ -93,6 +95,11 @@ final class Fake: Controls {
     func visible(_ pid: pid_t) -> Bool { active }
     var decorative = false
     func leaf(_ item: Int) -> Bool { tree[item]?.isEmpty ?? true }
+    func confirmedEmpty(_ item: Int) -> Bool { tree[item] == [] }
+    func buttonText(_ item: Int, _ name: String) throws -> String? {
+        if failedButtonAttribute == name { throw Failure.send_unavailable }
+        return text(item,name)
+    }
     func editorEnabled(_ item: Int) -> Bool { flag(item,kAXEnabledAttribute) == true }
     var observations = 0
     func settle() { observations += 1; afterWrite?(self) }

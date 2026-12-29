@@ -247,6 +247,7 @@ struct Automation<D: Controls> {
                         action = { desktop.press(filled.button) }
                     }
                     try verify(process)
+                    if !useReturn { try verifySend(desktop,filled) }
                 } catch {
                     ticket.stage = .withheld
                     try journal.save(ticket, reserve: false)
