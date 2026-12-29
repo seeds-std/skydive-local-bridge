@@ -712,6 +712,134 @@ private func testObservedQuartet() throws {
         installLeaves(d,start:11)
         return f
     }
+    func emptyFixture() throws -> Fixture {
+        let f = try fixture()
+        let d = f.ui
+        d.tree[10] = [15,3,11,12,13,14]
+        d.tree[3] = [16,4,7,8]
+        d.tree[16] = []
+        d.labels[16] = [kAXRoleAttribute:kAXStaticTextRole]
+        d.links[16] = [kAXParentAttribute:3,kAXWindowAttribute:2]
+        d.facts[16] = d.facts[11]
+        d.setters[16] = d.setters[11]
+        d.actionMap[16] = []
+        d.links[4]?[kAXWindowAttribute] = 2
+        for key in [9,10,15,3] {
+            d.links[key]?[kAXWindowAttribute] = 2
+            d.facts[key] = [kAXFocusedAttribute:.flag(false)]
+            d.setters[key] = d.setters[11]
+        }
+        for key in [7,8] { d.actionMap[key] = [kAXPressAction] }
+        return f
+    }
+    func filled(_ d: Fake) {
+        installLeaves(d,start:21)
+        d.tree[10] = [15,3,21,22,23,24]
+        d.tree[3] = [4,7,8]
+        d.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive"
+    }
+    for useReturn in [true,false] {
+        let f = try emptyFixture()
+        let d = f.ui
+        let before = try initialLauncher(d,process:d.processStamp(42),requireKeyboard:true)
+        precondition(d.characterCount(before.target.field) == 0 && before.panel != nil)
+        let next = try launcher(d,pid:42,filled:false)
+        precondition(before == next && d.characterCount(next.target.field) == 0 && d.reads == 0 && d.writes == 0)
+        d.afterWrite = { ui in
+            filled(ui)
+            if !useReturn && ui.observations == 2 { ui.labels[7]?[kAXDescriptionAttribute] = "Send" }
+        }
+        // Start the CLI's own focus checks independently of the empty observations.
+        d.focusReads = 0
+        let opt = useReturn ? "--return" : nil
+        let presses = useReturn ? 0 : 1
+        let first = f.expect("run","result",presses,option:opt,activate:true)
+        let second = f.expect("result","result",presses)
+        f.expect("run","duplicate_id",presses,option:opt,activate:true)
+        precondition(first.text == second.text && d.writes == 1 && d.activations == 1 &&
+                     d.returns + d.presses == 1 && d.observations == 2)
+    }
+    var refusals = 0
+    func rejectEmpty(_ code: String = "launcher_unknown", _ change: (Fake) -> Void) throws {
+        let f = try emptyFixture()
+        change(f.ui)
+        f.expect("run",code,0,option:"--return",activate:true)
+        let old = try Journal(directory:f.journal).lookup(f.id)
+        precondition(old?.process == nil && f.ui.writes == 0 && f.ui.returns == 0 && f.ui.activations == 0)
+        refusals += 1
+    }
+    for key in [kAXFocusedAttribute,kAXValueAttribute,kAXSelectedTextAttribute,
+                kAXSelectedTextRangeAttribute,kAXSelectedTextRangesAttribute] {
+        for bad in [AXFact.unsupported,.failed,.flag(true)] { try rejectEmpty { $0.setters[16]?[key] = bad } }
+    }
+    for key in [kAXDefaultButtonAttribute,kAXCancelButtonAttribute,kAXFocusedUIElementAttribute,kAXLinkedUIElementsAttribute] {
+        for bad in [AXFact.unsupported,.failed,.present] { try rejectEmpty { $0.facts[16]?[key] = bad } }
+    }
+    for bad in [AXFact.failed,.unsupported,.present,.flag(true),.flag(false)] {
+        try rejectEmpty { $0.facts[16]?[kAXFocusedAttribute] = bad }
+    }
+    for bad in [AXFact.failed,.unsupported,.present,.noValue,.flag(false)] {
+        try rejectEmpty { $0.facts[16]?[kAXEnabledAttribute] = bad }
+    }
+    try rejectEmpty { $0.tree[16] = [17] }
+    try rejectEmpty { $0.tree[16] = nil }
+    try rejectEmpty { $0.actionMap[16] = nil }
+    try rejectEmpty { $0.actionMap[16] = [kAXPressAction] }
+    try rejectEmpty { $0.actionMap[7] = nil }
+    try rejectEmpty { $0.actionMap[3] = [kAXPressAction] }
+    try rejectEmpty { $0.links[16]?[kAXWindowAttribute] = 90 }
+    try rejectEmpty { $0.tree[3]?.swapAt(0,1) }
+    try rejectEmpty { $0.tree[10]?.swapAt(0,1) }
+    try rejectEmpty { $0.tree[2]?.swapAt(0,1) }
+    try rejectEmpty { $0.labels[16]?[kAXRoleAttribute] = kAXUnknownRole }
+    try rejectEmpty { $0.tree[1] = [2] }
+    try rejectEmpty { $0.characters = 1 }
+    try rejectEmpty { $0.characters = nil }
+    try rejectEmpty("launcher_hierarchy") { $0.links[16]?[kAXParentAttribute] = 10 }
+    try rejectEmpty("launcher_hierarchy") { $0.foreign = 16 }
+    try rejectEmpty("launcher_other_input") { $0.labels[16]?[kAXRoleAttribute] = kAXTextFieldRole }
+    try rejectEmpty("keyboard_focus") { $0.links[1]?[kAXFocusedUIElementAttribute] = 7 }
+    for (i,code) in ["launcher_unknown","route_changed","layout_unstable","target_changed",
+                     "keyboard_focus","target_changed","route_changed","panel_changed",
+                     "route_changed","layout_unstable","route_changed"].enumerated() {
+        let f = try emptyFixture()
+        f.ui.afterWrite = { [unowned f] ui in
+            filled(ui)
+            switch i {
+            case 0: ui.tree[3]?.insert(16,at:0)
+            case 1: ui.tree[3]?.swapAt(1,2)
+            case 2: if ui.observations == 2 { ui.tree[10]?.swapAt(2,3) }
+            case 3: ui.labels[5]?[kAXValueAttribute] = "changed"
+            case 4: ui.keyboard = 7
+            case 5: f.put("other")
+            case 6:
+                ui.tree[10]?[2] = 16
+                ui.links[16]?[kAXParentAttribute] = 10
+                ui.labels[16]?[kAXRoleAttribute] = kAXUnknownRole
+            case 7: ui.tree[1] = [2]
+            case 8: ui.setters[3]?[kAXValueAttribute] = .flag(true)
+            case 9: if ui.observations == 2 { ui.facts[10]?[kAXLinkedUIElementsAttribute] = .failed }
+            default: ui.actionMap[8] = []
+            }
+        }
+        f.expect("run",code,0,option:"--return",activate:true)
+        let old = try Journal(directory:f.journal).lookup(f.id)
+        precondition(old?.process == nil && f.ui.writes == 1 && f.ui.returns == 0)
+        refusals += 1
+    }
+    do {
+        let f = try emptyFixture()
+        f.ui.afterWrite = filled
+        f.ui.returnGuard = { [unowned f] phase in
+            if phase == 4 { f.ui.tree[3]?.insert(16,at:0) }
+        }
+        f.expect("run","launcher_unknown",0,option:"--return",activate:true)
+        f.expect("result","withheld",0)
+        let old = try Journal(directory:f.journal).lookup(f.id)
+        precondition(old?.process != nil && f.ui.writes == 1 && f.ui.returns == 0)
+        refusals += 1
+    }
+    print("PASS: measured empty layout and legacy handoff, 2 single dispatches and \(refusals) denials")
     for scenario in 0..<6 {
         let useReturn = scenario % 2 == 1
         let activate = scenario >= 2

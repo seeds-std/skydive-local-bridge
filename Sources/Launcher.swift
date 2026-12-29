@@ -214,7 +214,7 @@ struct AuxiliaryPanel<Item: Equatable>: Equatable {
 
 // A snapshot must not query old AX objects after the application redraws.
 enum LayoutSlot<Item: Equatable>: Equatable {
-    case fixed(Item), passive(String), observedUnknown, scrollbar(Item)
+    case fixed(Item), passive(String), observedUnknown, measuredEditor(Item), emptyStatic(Item), scrollbar(Item)
 }
 
 struct Scrollbar<Item: Equatable>: Equatable {
@@ -251,7 +251,16 @@ struct Launcher<Item: Equatable>: Equatable {
                 }
             }
         }
-        guard common(self) == common(prior) else { throw Failure.route_changed }
+        var before = common(prior)
+        for row in before.indices {
+            // Compare the same verified editor on both sides, removing only its first child.
+            if before[row].count > 1, case .measuredEditor = before[row][0],
+               case let .emptyStatic(item) = before[row][1] {
+                guard !hierarchy.contains(where: { $0.contains(item) }) else { throw Failure.route_changed }
+                before[row].remove(at:1)
+            }
+        }
+        guard common(self) == before else { throw Failure.route_changed }
         // A replacement in the same slot is possible after insertion. A known
         // member moving to another slot in the quartet is not a replacement.
         if let index = route.firstIndex(where: { $0.contains(.observedUnknown) }) {
@@ -299,7 +308,7 @@ private func noInputRoutes<D: Controls>(_ d: D, _ item: D.Item) -> Bool {
             .allSatisfy { absent.contains(d.fact(item,$0)) }
 }
 
-private enum LeafKind { case ordinary, observedUnknown }
+private enum LeafKind { case ordinary, observed }
 
 private func passiveLeaf<D: Controls>(_ d: D, _ item: D.Item, _ role: String, _ trace: LayoutTrace?,
                                      candidateWindow: D.Item? = nil) -> LeafKind? {
@@ -307,7 +316,7 @@ private func passiveLeaf<D: Controls>(_ d: D, _ item: D.Item, _ role: String, _ 
     var problems: [LayoutInfo.Cause] = []
     let enabled = d.fact(item,kAXEnabledAttribute)
     let focused = d.fact(item,kAXFocusedAttribute)
-    let observed = candidateWindow != nil && role == kAXUnknownRole &&
+    let observed = candidateWindow != nil && (role == kAXUnknownRole || role == kAXStaticTextRole) &&
         enabled == .flag(true) && focused == .noValue
     if observed {
         if !d.confirmedEmpty(item) { problems.append(.childrenOrUnreadable) }
@@ -337,7 +346,7 @@ private func passiveLeaf<D: Controls>(_ d: D, _ item: D.Item, _ role: String, _ 
         }
     }
     guard problems.isEmpty else { trace?.reject(role,problems); return nil }
-    return observed ? .observedUnknown : .ordinary
+    return observed ? .observed : .ordinary
 }
 
 // Only the observed non-input wrapper is eligible. Never perform its AXRaise action.
@@ -622,16 +631,25 @@ private func inspectLauncher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, wait
     var action: D.Item?
     var sendEnabled = false
     var observed: [D.Item] = []
+    var emptyStatic: D.Item?
+    var measuredEditor: D.Item?
+    let emptyCandidate = !filled && !waiting && windows.count == 2 && contents.count == 8 &&
+        d.characterCount(field) == 0
     var stop: D.Item?
     for item in contents {
         let role = d.text(item,kAXRoleAttribute)
         switch role {
         case kAXScrollAreaRole: continue
         case kAXStaticTextRole,kAXUnknownRole:
-            guard let role, let kind = passiveLeaf(d,item,role,trace,candidateWindow:contents.count == 7 ? w : nil)
+            let candidate = emptyCandidate || (contents.count == 7 && role == kAXUnknownRole)
+            guard let role, let kind = passiveLeaf(d,item,role,trace,candidateWindow:candidate ? w : nil)
             else { throw Failure.launcher_unknown }
-            if kind == .observedUnknown { observed.append(item) }
-            else { passive.append((item,role)) }
+            if kind == .ordinary { passive.append((item,role)) }
+            else if role == kAXUnknownRole { observed.append(item) }
+            else {
+                guard emptyStatic == nil else { throw Failure.launcher_unknown }
+                emptyStatic = item
+            }
         case kAXLayoutAreaRole, kAXLayoutItemRole: throw Failure.launcher_layout
         case kAXProgressIndicatorRole, kAXBusyIndicatorRole: throw Failure.launcher_progress
         case kAXTextAreaRole, kAXTextFieldRole: throw Failure.launcher_other_input
@@ -655,7 +673,7 @@ private func inspectLauncher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, wait
     guard let button = action else { throw Failure.send_unavailable }
     // The four leaves were siblings of the editor group, never inside it.
     // Require both surrounding empty groups and the exact direct child sets.
-    if !observed.isEmpty {
+    if !observed.isEmpty || emptyStatic != nil {
         func childrenOf(_ item: D.Item) -> [D.Item] {
             hierarchy.first(where: { $0.first == item }).map { Array($0.dropFirst()) } ?? []
         }
@@ -666,10 +684,32 @@ private func inspectLauncher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, wait
         guard observed.count == 4, root.count == 2, root.contains(group), root.contains(where:emptyGroup),
               wrapper.count == 6, observed.allSatisfy(wrapper.contains), wrapper.contains(where:emptyGroup),
               let editor = wrapper.first(where: { childrenOf($0).contains(scroll) }),
-              let stop, childrenOf(editor).count == 3, childrenOf(editor).contains(button),
+              let stop, childrenOf(editor).count == (emptyStatic == nil ? 3 : 4), childrenOf(editor).contains(button),
               childrenOf(editor).contains(stop), d.actions(group) == [], d.actions(editor) == []
         else {
             trace?.reject(kAXUnknownRole,[.route])
+            throw Failure.launcher_unknown
+        }
+        // The extra leaf was observed only before the scroll area of an empty editor.
+        // Match the ordered shape, including both surrounding empty groups.
+        func verifiedGroup(_ node: D.Item) -> Bool {
+            d.element(node,kAXWindowAttribute) == w && d.actions(node) == [] &&
+            d.fact(node,kAXEnabledAttribute) == .unsupported && d.fact(node,kAXFocusedAttribute) == .flag(false) &&
+            [kAXFocusedAttribute,kAXValueAttribute,kAXSelectedTextAttribute,kAXSelectedTextRangeAttribute,
+             kAXSelectedTextRangesAttribute].allSatisfy { d.settableFact(node,$0) == .flag(false) } &&
+            [kAXDefaultButtonAttribute,kAXCancelButtonAttribute,kAXFocusedUIElementAttribute,
+             kAXLinkedUIElementsAttribute].allSatisfy { d.fact(node,$0) == .unsupported }
+        }
+        let row = childrenOf(editor)
+        let prefix = emptyStatic.map { [$0,scroll] } ?? [scroll]
+        if root[1] == group, emptyGroup(root[0]), emptyGroup(wrapper[0]),
+           wrapper == [wrapper[0],editor] + observed, row.starts(with:prefix), childrenOf(scroll) == [field],
+           d.element(scroll,kAXWindowAttribute) == w,
+           d.actions(button) == [kAXPressAction], d.actions(stop) == [kAXPressAction],
+           [root[0],group,wrapper[0],editor].allSatisfy(verifiedGroup) {
+            measuredEditor = editor
+        } else if emptyStatic != nil {
+            trace?.reject(kAXStaticTextRole,[.route])
             throw Failure.launcher_unknown
         }
     }
@@ -682,6 +722,8 @@ private func inspectLauncher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, wait
         return row.map { item in
             if bars.contains(where: { $0.item == item }) { return .scrollbar(item) }
             if observed.contains(item) { return .observedUnknown }
+            if item == measuredEditor { return .measuredEditor(item) }
+            if item == emptyStatic { return .emptyStatic(item) }
             if let match = passive.first(where: { $0.0 == item }) { return .passive(match.1) }
             return .fixed(item)
         }
