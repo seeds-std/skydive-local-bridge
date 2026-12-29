@@ -81,13 +81,21 @@ struct Mac: Desktop {
         AXUIElementSetAttributeValue(item, kAXValueAttribute as CFString, value as CFString) == .success
     }
 
+    func processStamp(_ pid: pid_t) throws -> ProcessStamp {
+        guard pid > 0, let app = NSRunningApplication(processIdentifier: pid),
+              app.bundleIdentifier == Self.bundle, !app.isTerminated,
+              let launched = app.launchDate, launched.timeIntervalSince1970.isFinite
+        else { throw Failure.process_changed }
+        return ProcessStamp(pid: pid, launched: launched)
+    }
+
     // Return is a separately selected transport. Never activate an app or move focus here.
-    func prepareReturn(_ ui: Launcher<Item>, request: String, before: Date) throws -> () -> Void {
+    func prepareReturn(_ ui: Launcher<Item>, request: String, process: ProcessStamp) throws -> () -> Void {
         let pid = ui.target.pid
         let app = application(pid)
         let field = ui.target.field
         guard pid > 0, let running = NSRunningApplication(processIdentifier: pid),
-              let launch = running.launchDate, launch < before,
+              try processStamp(pid) == process,
               let source = CGEventSource(stateID: .privateState),
               let down = CGEvent(keyboardEventSource:source,virtualKey:CGKeyCode(kVK_Return),keyDown:true),
               let up = CGEvent(keyboardEventSource:source,virtualKey:CGKeyCode(kVK_Return),keyDown:false)

@@ -29,7 +29,12 @@ final class Fake: Controls {
     var pressOK = true
     var returnChecks = 0, returns = 0
     var returnGuard: ((Int) throws -> Void)?
-    func prepareReturn(_ ui: Launcher<Int>, request: String, before: Date) throws -> () -> Void {
+    var launched = Date(timeIntervalSince1970: 1_800_000_000.125)
+    func processStamp(_ pid: pid_t) throws -> ProcessStamp {
+        ProcessStamp(pid: pid, launched: launched)
+    }
+    func prepareReturn(_ ui: Launcher<Int>, request: String, process: ProcessStamp) throws -> () -> Void {
+        guard try processStamp(ui.target.pid) == process else { throw Failure.process_changed }
         returnChecks += 1
         try returnGuard?(returnChecks)
         return {

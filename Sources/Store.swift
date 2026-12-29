@@ -88,6 +88,17 @@ final class Store {
         return Baseline(file: file, high: try number("SELECT coalesce(max(id),0) FROM tasks"))
     }
 
+    func verifyUnreceived(_ ticket: Ticket) throws {
+        guard try match(ticket) == nil else { throw Failure.release_refused }
+        guard try baseline(excluding: ticket.id) == ticket.base else { throw Failure.store_changed }
+        // A malformed or relocated tag must not count as proof of absence.
+        guard try number("""
+            SELECT EXISTS(SELECT 1 FROM tasks
+            WHERE json_type(CAST(record AS TEXT),'$.request') IS NOT 'text'
+               OR instr(upper(json_extract(CAST(record AS TEXT),'$.request')),?) > 0)
+            """, [ticket.id]) == 0 else { throw Failure.release_refused }
+    }
+
     func match(_ t: Ticket) throws -> TaskRecord? {
         guard t.base.file == file else { throw Failure.store_changed }
         let sql = """

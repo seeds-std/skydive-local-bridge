@@ -12,7 +12,7 @@ func stdinLine() throws -> Data {
 }
 
 func main(_ args: [String]) -> (Report, Int32) {
-    if let command = args.first, ["run","send","wait","result","id","store-check","return-check"].contains(command) {
+    if let command = args.first, ["run","send","wait","result","id","store-check","return-check","release"].contains(command) {
         let automation = Automation(desktop: Mac(), store: Store.current, openJournal: {
             guard let dir = Bundle.main.executableURL?.deletingLastPathComponent() else { throw Failure.ticket_error }
             return try Journal(directory: dir.appendingPathComponent("bridge-receipts"))

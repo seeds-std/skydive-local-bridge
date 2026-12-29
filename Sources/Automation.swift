@@ -8,11 +8,16 @@ struct Automation<D: Controls> {
     var now: () -> Double = { ProcessInfo.processInfo.systemUptime }
     var pause: () -> Void = { Thread.sleep(forTimeInterval: 0.5) }
 
-    private func waitForSend(_ initial: Launcher<D.Item>, request: String) throws -> Launcher<D.Item> {
+    private func verify(_ process: ProcessStamp) throws {
+        guard try desktop.processStamp(process.pid) == process else { throw Failure.process_changed }
+    }
+
+    private func waitForSend(_ initial: Launcher<D.Item>, request: String, process: ProcessStamp) throws -> Launcher<D.Item> {
         let deadline = now() + 3
         for _ in 0..<12 {
             desktop.settle()
             let ui = try launcher(desktop, pid: initial.target.pid, filled: true, waiting: true)
+            try verify(process)
             guard ui.target == initial.target, ui.group == initial.group,
                   desktop.flag(ui.target.field,kAXFocusedAttribute) == true else { throw Failure.target_changed }
             try validateField(desktop,ui,request)
@@ -49,6 +54,20 @@ struct Automation<D: Controls> {
                 return (Report(ok: true, code: "store_idle"),0)
             }
             guard let mode = args.first else { throw Failure.usage }
+            if mode == "release" {
+                guard args.count == 3, args[1] == "--confirm-not-received",
+                      let uuid = UUID(uuidString: args[2]) else { throw Failure.usage }
+                let key = uuid.uuidString
+                id = key
+                try lock()
+                let journal = try openJournal()
+                pending = journal.pending
+                guard let saved = journal.lookup(key) else { throw Failure.unknown_id }
+                try restore(saved)
+                try journal.releaseReturn(key, store: store)
+                pending = nil
+                return report("released",0)
+            }
             let preflight = mode == "return-check" && args.count == 2
             let submit = mode == "run" || mode == "send" || preflight
             let existing = preflight || (args.count == 3 && args[1] == "--return-existing")
@@ -70,16 +89,19 @@ struct Automation<D: Controls> {
                 // an empty editor and no matching DB record. Never repeat AXPress.
                 let prior = journal.lookup(key)
                 if let prior { try restore(prior) }
-                if let prior, prior.stage != .withheld || prior.task != nil { throw Failure.duplicate_id }
+                if let prior, prior.stage != .withheld || prior.task != nil || prior.released == true {
+                    throw Failure.duplicate_id
+                }
+                if existing && prior == nil { throw Failure.unknown_id }
+                if existing && prior?.process == nil { throw Failure.process_changed }
                 guard desktop.trusted else { throw Failure.no_accessibility }
                 let pid = try desktop.signedPID()
+                let process = try desktop.processStamp(pid)
+                if let original = prior?.process, original != process { throw Failure.process_changed }
                 guard pending == nil else { throw Failure.other_request }
                 let base = try store().baseline(excluding: key)
-                if existing && prior == nil { throw Failure.unknown_id }
                 attempted = false
-                accepted = false
-                completed = false
-                ticket = prior ?? Ticket(id: key, base: base)
+                ticket = prior ?? Ticket(id: key, base: base, process: process)
                 let request = try ticket.wrap(input)
                 if let prior, prior.base != base || prior.hash != ticket.hash { throw Failure.duplicate_id }
                 let initial: Launcher<D.Item>
@@ -97,37 +119,53 @@ struct Automation<D: Controls> {
                 } else {
                     initial = try launcher(desktop,pid: pid,filled: false)
                     try validateField(desktop,initial,"")
+                    try verify(process)
                     if useReturn {
-                        _ = try desktop.prepareReturn(initial,request:"",before:Date())
+                        _ = try desktop.prepareReturn(initial,request:"",process:process)
                     } else if !desktop.focus(initial.target.field) { throw Failure.editor_disabled }
-                    guard try store().baseline() == base,
+                    guard try store().baseline(excluding:key) == base,
                           try launcher(desktop,pid: pid,filled: false) == initial,
                           desktop.flag(initial.target.field,kAXFocusedAttribute) == true else { throw Failure.target_changed }
                     ticket.stage = .withheld
-                    try journal.save(ticket, reserve: false)
+                    if prior == nil { try journal.save(ticket, reserve: false) }
                     try validateField(desktop,initial,"")
+                    try verify(process)
                     guard desktop.insert(initial.target.field, request) else { throw Failure.write_uncertain }
                     if useReturn { desktop.settle() }
+                    if ticket.process == nil {
+                        // Only a newly written, read-back draft can acquire a stamp.
+                        // Leave the legacy receipt unchanged on any uncertainty.
+                        let fresh = try launcher(desktop,pid:pid,filled:true,waiting:true)
+                        guard fresh.target == initial.target, fresh.group == initial.group,
+                              desktop.flag(fresh.target.field,kAXFocusedAttribute) == true,
+                              try store().baseline(excluding:key) == base else { throw Failure.target_changed }
+                        try validateField(desktop,fresh,request)
+                        try verify(process)
+                        ticket.process = process
+                        try journal.save(ticket,reserve:false)
+                    }
                 }
 #endif
                 let filled: Launcher<D.Item>
-                let receipt = try journal.receiptDate()
                 if useReturn {
                     filled = try launcher(desktop,pid:pid,filled:false)
                     guard filled == initial else { throw Failure.target_changed }
                     try validateField(desktop,filled,request)
-                    _ = try desktop.prepareReturn(filled, request:request, before:receipt)
+                    _ = try desktop.prepareReturn(filled, request:request, process:process)
+                    try verify(process)
                     if preflight { return report("return_ready",0) }
                 } else {
-                    filled = try waitForSend(initial,request: request)
+                    filled = try waitForSend(initial,request: request,process:process)
                 }
                 let action: () -> Bool
                 ticket.stage = .armed
+                ticket.transport = useReturn ? .returnKey : .button
                 try journal.save(ticket, reserve: true)
                 do {
                     guard try store().baseline(excluding:key) == base,
                           try launcher(desktop,pid: pid,filled: !useReturn) == filled,
-                          desktop.flag(filled.target.field,kAXFocusedAttribute) == true
+                          desktop.flag(filled.target.field,kAXFocusedAttribute) == true,
+                          try store().baseline(excluding:key) == base
                     else { throw Failure.target_changed }
                     try validateField(desktop,filled,request)
 #if EDIT_PROBE
@@ -135,11 +173,12 @@ struct Automation<D: Controls> {
                     try verifyAndEdit(mac,final,request,probeTicket,checkOnly:true)
 #endif
                     if useReturn {
-                        let post = try desktop.prepareReturn(filled,request:request,before:receipt)
+                        let post = try desktop.prepareReturn(filled,request:request,process:process)
                         action = { post(); return true }
                     } else {
                         action = { desktop.press(filled.button) }
                     }
+                    try verify(process)
                 } catch {
                     ticket.stage = .withheld
                     try journal.save(ticket, reserve: false)
@@ -192,8 +231,7 @@ struct Automation<D: Controls> {
                     if mode == "result" { return report("pending",9) }
                 } else {
                     if ticket.task != nil { throw Failure.store_changed }
-                    accepted = false
-                    completed = false
+                    // Absence in one snapshot cannot rule out manual submission or DB lag.
                     if ticket.stage == .withheld { return report("withheld",5) }
                     if mode == "result" { return report("unconfirmed",9) }
                 }

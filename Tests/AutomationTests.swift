@@ -59,8 +59,8 @@ private final class Fixture {
         let (report,rc) = a.handle([command] + (option.map { [$0] } ?? []) + [key ?? id],read: {
             precondition(["run","send","return-check"].contains(command))
             return Data(self.input.utf8)
-        }, lock: { precondition(["run","send","return-check"].contains(command)) })
-        precondition(report.code == code && report.id == (key ?? id) && ui.presses == presses,
+        }, lock: { precondition(["run","send","return-check","release"].contains(command)) })
+        precondition(report.code == code && report.id == (code == "usage" ? nil : (key ?? id)) && ui.presses == presses,
                      "line \(line) expected \(code), got \(report.code), presses \(ui.presses)")
         precondition(!report.retry && report.ok == (rc == 0))
         if code == "result" {
@@ -101,12 +101,16 @@ func testAutomation() throws {
         let f = try Fixture()
         unknown(f.expect("result","unknown_id",0))
         unknown(f.expect("wait","unknown_id",0))
+        unknown(f.expect("return-check","unknown_id",0))
         f.expect("run","result",1)
+        let known = f.expect("return-check","duplicate_id",1)
+        precondition(known.sendAttempted == true && known.accepted == true && known.completed == true)
         let journal = try Journal(directory:f.journal)
         withExtendedLifetime(journal) {
             unknown(f.expect("result","busy",1))
             unknown(f.expect("wait","busy",1))
             unknown(f.expect("send","busy",1))
+            unknown(f.expect("return-check","busy",1))
         }
     }
     do {
@@ -179,7 +183,7 @@ func testAutomation() throws {
         let f = try Fixture()
         f.ui.send = { [unowned f] in f.original = $0 }
         let r = f.expect("run","timeout",1)
-        precondition(r.sendAttempted == true && r.accepted == false)
+        precondition(r.sendAttempted == true && r.accepted == nil && r.completed == nil)
         f.expect("result","unconfirmed",1)
         let duplicate = f.expect("run","duplicate_id",1)
         precondition(duplicate.sendAttempted == true && duplicate.accepted == nil && duplicate.completed == nil)
@@ -206,6 +210,8 @@ func testAutomation() throws {
         let uncertain = f.expect("result","unconfirmed",0)
         precondition(uncertain.sendAttempted == nil)
         unknown(f.expect("send","duplicate_id",0))
+        unknown(f.expect("return-check","duplicate_id",0))
+        unknown(f.expect("release","release_refused",0,option:"--confirm-not-received"))
         f.expect("run","other_request",0,key:UUID().uuidString)
         f.put(request,body:"You asked: \(f.input)")
         f.expect("result","invalid_reply",0)
@@ -388,5 +394,217 @@ func testAutomation() throws {
                         "task_failed","unsupported_record","ambiguous","ambiguous",
                         "unsupported_record","unsupported_record","unsupported_record"][i],1)
     }
+    try testContinuityAndState()
+    try testRelease()
     print("PASS: automatic submissions and rechecks with synthetic controls and SQLite")
+}
+
+private func testContinuityAndState() throws {
+    func legacyDraft(_ f: Fixture) throws -> String {
+        var legacy = Ticket(id:f.id,base:try Store(f.url).baseline())
+        legacy.stage = .withheld
+        let request = try legacy.wrap(f.input)
+        try Journal(directory:f.journal).save(legacy,reserve:false)
+        return request
+    }
+    do {
+        let f = try Fixture()
+        let request = try legacyDraft(f)
+        f.ui.labels[5]?[kAXValueAttribute] = request
+        f.ui.characters = request.utf16.count
+        f.expect("return-check","process_changed",0)
+        f.expect("run","process_changed",0,option:"--return-existing")
+        f.expect("run","not_empty",0)
+        precondition(f.ui.writes == 0 && f.ui.returns == 0)
+        f.put(request)
+        f.expect("result","result",0)
+        f.expect("wait","result",0)
+    }
+    for useReturn in [false,true] {
+        let f = try Fixture()
+        let request = try legacyDraft(f)
+        if useReturn { f.ui.afterWrite = { $0.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" } }
+        f.expect("run","result",useReturn ? 0 : 1,option:useReturn ? "--return" : nil)
+        f.expect("result","result",useReturn ? 0 : 1)
+        precondition(f.ui.writes == 1 && f.original == request && f.ui.returns == (useReturn ? 1 : 0))
+        let saved = try Journal(directory:f.journal).lookup(f.id)
+        precondition(saved?.process == ProcessStamp(pid:42,launched:f.ui.launched))
+    }
+    for (i,code) in ["duplicate_id","duplicate_id","duplicate_id","write_uncertain",
+                     "target_changed","process_changed","busy"].enumerated() {
+        let f = try Fixture()
+        let request = try legacyDraft(f)
+        switch i {
+        case 0: f.input += " changed"
+        case 1: f.put("other")
+        case 2: f.put(request)
+        case 3: f.ui.writeOK = false
+        case 4: f.ui.readback = "changed"
+        case 5: f.ui.beforeInspection = { if $0.inspections == 4 { $0.launched.addTimeInterval(1) } }
+        default: f.sql("INSERT INTO pending VALUES('other')")
+        }
+        f.expect("run",code,0)
+        let saved = try Journal(directory:f.journal).lookup(f.id)
+        precondition(saved?.process == nil && saved?.stage == .withheld && saved?.hash == digest(request))
+        precondition(f.ui.writes == ((3...5).contains(i) ? 1 : 0))
+    }
+    do {
+        let f = try Fixture()
+        f.ui.afterWrite = { $0.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
+        f.expect("run","send_unavailable",0)
+        f.ui.launched.addTimeInterval(1)
+        // Another ticket rewrites the shared file after a restart with the same PID.
+        let other = Ticket(id:UUID().uuidString,base:try Store(f.url).baseline(),stage:.withheld)
+        try Journal(directory:f.journal).save(other,reserve:false)
+        f.expect("return-check","process_changed",0)
+        f.expect("run","process_changed",0,option:"--return-existing")
+        precondition(f.ui.writes == 1 && f.ui.returns == 0)
+    }
+    for index in [2,3,4,5] {
+        let f = try Fixture()
+        f.ui.beforeInspection = { if $0.inspections == index { $0.launched.addTimeInterval(1) } }
+        f.expect("run","process_changed",0)
+        precondition(f.ui.writes == (index <= 3 ? 0 : 1))
+    }
+    do {
+        let f = try Fixture()
+        var previous = Ticket(id:f.id,base:try Store(f.url).baseline(),
+                              process:try f.ui.processStamp(41),stage:.withheld)
+        _ = try previous.wrap(f.input)
+        try Journal(directory:f.journal).save(previous,reserve:false)
+        f.expect("run","process_changed",0)
+        precondition(f.ui.writes == 0)
+    }
+    do {
+        let f = try Fixture()
+        f.ui.afterWrite = { $0.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
+        f.ui.returnGuard = { [unowned f] in if $0 == 3 { f.ui.launched.addTimeInterval(1) } }
+        f.expect("run","process_changed",0,option:"--return")
+        precondition(f.ui.returns == 0)
+    }
+    do {
+        let f = try Fixture()
+        f.ui.afterWrite = { [unowned f] ui in
+            f.put(ui.labels[5]![kAXValueAttribute]!)
+            ui.labels[5]?[kAXValueAttribute] = ""
+        }
+        let stopped = f.expect("run","target_changed",0)
+        precondition(stopped.sendAttempted == false && stopped.accepted == nil && stopped.completed == nil)
+        f.expect("result","result",0)
+        let duplicate = f.expect("return-check","duplicate_id",0)
+        precondition(duplicate.sendAttempted == false && duplicate.accepted == true && duplicate.completed == true)
+    }
+    do {
+        let f = try Fixture()
+        f.ui.send = nil
+        f.onWait = { [unowned f] in f.sql("PRAGMA user_version=5") }
+        let failure = f.expect("run","unsupported_schema",1)
+        precondition(failure.sendAttempted == true && failure.accepted == nil && failure.completed == nil)
+        let check = f.expect("return-check","duplicate_id",1)
+        precondition(check.sendAttempted == true && check.accepted == nil && check.completed == nil)
+    }
+    for duringInspection in [false,true] {
+        let f = try Fixture()
+        // AX may still show the original request and enabled button even after manual submission.
+        if duringInspection {
+            f.ui.beforeInspection = { [unowned f] ui in
+                if ui.inspections == 5 { f.put(ui.labels[5]![kAXValueAttribute]!) }
+            }
+        } else {
+            f.ui.afterWrite = { [unowned f] ui in f.put(ui.labels[5]![kAXValueAttribute]!) }
+        }
+        let stopped = f.expect("run","duplicate_id",0)
+        precondition(stopped.sendAttempted == false && stopped.accepted == nil && stopped.completed == nil)
+        f.expect("result","result",0)
+        let duplicate = f.expect("return-check","duplicate_id",0)
+        precondition(duplicate.sendAttempted == false && duplicate.accepted == true && duplicate.completed == true)
+    }
+}
+
+private func testRelease() throws {
+    let confirm = "--confirm-not-received"
+    func timedOut() throws -> Fixture {
+        let f = try Fixture()
+        f.ui.afterWrite = { $0.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
+        f.ui.send = { [unowned f] in f.original = $0 }
+        f.expect("send","timeout",0,option:"--return")
+        return f
+    }
+    do {
+        let f = try timedOut()
+        f.expect("release","usage",0)
+        f.expect("release","usage",0,option:"--return")
+        f.expect("release","unknown_id",0,key:UUID().uuidString,option:confirm)
+        do {
+            let journal = try Journal(directory:f.journal)
+            precondition(journal.pending == f.id)
+            _ = withExtendedLifetime(journal) { f.expect("release","busy",0,option:confirm) }
+        }
+        f.expect("run","other_request",0,key:UUID().uuidString)
+        let released = f.expect("release","released",0,option:confirm)
+        precondition(released.sendAttempted == true && released.accepted == nil &&
+                     released.completed == nil && released.pendingID == nil)
+        f.expect("release","release_refused",0,option:confirm)
+        f.expect("result","unconfirmed",0)
+        f.expect("run","duplicate_id",0)
+        f.expect("return-check","duplicate_id",0)
+        let next = UUID().uuidString
+        var other = Ticket(id:next,base:try Store(f.url).baseline())
+        _ = try other.wrap("Another request")
+        try Journal(directory:f.journal).save(other,reserve:true)
+        f.put(f.original)
+        f.expect("result","result",0)
+        let journal = try Journal(directory:f.journal)
+        precondition(journal.pending == next && journal.lookup(f.id)?.released == true)
+        precondition(f.ui.returns == 1 && f.ui.writes == 1)
+    }
+    do {
+        let f = try Fixture()
+        f.ui.send = nil
+        f.expect("run","timeout",1)
+        f.expect("release","release_refused",1,option:confirm)
+        f.expect("send","other_request",1,key:UUID().uuidString)
+    }
+    do {
+        let f = try timedOut()
+        let journal = try Journal(directory:f.journal)
+        var observations = 0
+        do {
+            try journal.releaseReturn(f.id) {
+                observations += 1
+                if observations == 2 { f.put(f.original) }
+                return try Store(f.url)
+            }
+            preconditionFailure("Late receipt must block release")
+        } catch Failure.release_refused {
+            precondition(observations == 2 && journal.pending == f.id)
+        }
+    }
+    do {
+        let f = try timedOut()
+        // A relocated tag even at or below the original high watermark is contradictory.
+        f.put("reformatted " + f.original,key:0)
+        f.expect("release","release_refused",0,option:confirm)
+        f.expect("send","other_request",0,key:UUID().uuidString)
+    }
+    for (i,code) in ["busy","unsupported_schema","release_refused","store_changed",
+                     "unsupported_record","store_changed","store_unavailable"].enumerated() {
+        let f = try timedOut()
+        switch i {
+        case 0: f.sql("INSERT INTO pending VALUES('other')")
+        case 1: f.sql("PRAGMA user_version=9")
+        case 2: f.put(f.original)
+        case 3: f.put("another task")
+        case 4: f.put(f.original + "!")
+        case 5:
+            let old = f.root.appendingPathComponent("original.sqlite3")
+            try FileManager.default.moveItem(at:f.url,to:old)
+            try FileManager.default.copyItem(at:old,to:f.url)
+        default: f.sql("INSERT INTO tasks VALUES(1,X'01')")
+        }
+        let refused = f.expect("release",code,0,option:confirm)
+        precondition(refused.pendingID == f.id && refused.sendAttempted == true && f.ui.returns == 1)
+        let journal = try Journal(directory:f.journal)
+        precondition(journal.pending == f.id && journal.lookup(f.id)?.released == nil)
+    }
 }

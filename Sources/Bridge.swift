@@ -6,7 +6,7 @@ enum Failure: String, Error {
     case unverified_app, not_frontmost, wrong_target, not_writable, unreadable
     case not_empty, target_changed, busy, write_uncertain, reply_unsupported
     case store_unavailable, unsupported_schema, store_changed, ambiguous, unsupported_record
-    case ticket_error, duplicate_id, unknown_id, other_request, invalid_reply, send_unavailable
+    case ticket_error, duplicate_id, unknown_id, other_request, invalid_reply, send_unavailable, release_refused
     case launcher_windows, launcher_role, launcher_title, launcher_hierarchy, launcher_group
     case launcher_scroll, launcher_editor, editor_window, editor_description, editor_placeholder, editor_disabled
     case launcher_unknown, launcher_layout, launcher_progress, launcher_unreadable, launcher_other_input
@@ -22,7 +22,7 @@ enum Failure: String, Error {
         case .write_uncertain: 6
         case .reply_unsupported: 7
         case .store_unavailable, .unsupported_schema, .store_changed, .ambiguous, .unsupported_record,
-             .ticket_error, .duplicate_id, .unknown_id, .other_request, .invalid_reply: 8
+             .ticket_error, .duplicate_id, .unknown_id, .other_request, .invalid_reply, .release_refused: 8
         default: 5
         }
     }

@@ -3,10 +3,20 @@ import Foundation
 
 func digest(_ s: String) -> Data { Data(SHA256.hash(data: Data(s.utf8))) }
 
+struct ProcessStamp: Codable, Equatable {
+    let pid: pid_t
+    let launched: Date
+}
+
 struct Ticket: Codable {
     enum Stage: String, Codable { case armed, attempted, withheld }
+    enum Transport: String, Codable { case button, returnKey }
     let id: String
     let base: Baseline
+    // Missing on old tickets. Never reconstruct identity from the journal's file dates.
+    var process: ProcessStamp?
+    var transport: Transport?
+    var released: Bool?
     var start = "B" + UUID().uuidString.prefix(8) + ":"
     var end = ":" + UUID().uuidString.prefix(8)
     var hash = Data()
@@ -65,11 +75,6 @@ final class Journal {
     private let url: URL
     private let fd: Int32
     var pending: String? { entries.pending }
-    func receiptDate() throws -> Date {
-        guard let date = try url.resourceValues(forKeys: [.creationDateKey]).creationDate
-        else { throw Failure.ticket_error }
-        return date
-    }
 
     init(directory: URL) throws {
         let path = directory.path
@@ -98,7 +103,8 @@ final class Journal {
             guard next.pending == nil else { throw Failure.other_request }
             if let previous = next.tickets[ticket.id] {
                 guard previous.stage == .withheld, previous.task == nil,
-                      previous.hash == ticket.hash, previous.base == ticket.base
+                      previous.hash == ticket.hash, previous.base == ticket.base,
+                      previous.process != nil, previous.process == ticket.process
                 else { throw Failure.duplicate_id }
             }
             next.pending = ticket.id
@@ -106,6 +112,30 @@ final class Journal {
             next.pending = nil
         }
         next.tickets[ticket.id] = ticket
+        try persist(next)
+    }
+
+    // The caller holds both locks. Preserve the attempted ID even if a task appears later.
+    func releaseReturn(_ id: String, store: () throws -> Store) throws {
+        guard entries.pending == id, var ticket = entries.tickets[id], ticket.id == id,
+              ticket.stage == .attempted, ticket.transport == .returnKey, ticket.released != true,
+              ticket.task == nil, ticket.submission == nil, ticket.finished == nil,
+              let process = ticket.process, process.pid > 0, process.launched.timeIntervalSince1970.isFinite,
+              ticket.hash.count == 32, ticket.base.high >= 0,
+              !entries.tickets.contains(where: { key, other in
+                  key != other.id || (key != id && other.stage != .withheld &&
+                      other.task == nil && other.released != true)
+              }) else { throw Failure.release_refused }
+        try store().verifyUnreceived(ticket)
+        var next = entries
+        ticket.released = true
+        next.tickets[id] = ticket
+        next.pending = nil
+        try store().verifyUnreceived(ticket)
+        try persist(next)
+    }
+
+    private func persist(_ next: Entries) throws {
         do { try JSONEncoder().encode(next).write(to: url, options: .atomic) }
         catch { throw Failure.ticket_error }
         entries = next

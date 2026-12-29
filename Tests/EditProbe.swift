@@ -15,10 +15,7 @@ func verifyAndEdit(_ mac: Mac, _ initial: Launcher<Mac.Item>, _ request: String,
     let field = initial.target.field
     let app = mac.application(pid)
     let length = request.utf16.count
-    guard let folder = Bundle.main.executableURL?.deletingLastPathComponent(),
-          let created = try? folder.appendingPathComponent("bridge-receipts/tickets.json")
-            .resourceValues(forKeys: [.creationDateKey]).creationDate,
-          let launch = NSRunningApplication(processIdentifier: pid)?.launchDate, launch < created,
+    guard let process = ticket.process, try mac.processStamp(pid) == process,
           digest(request) == ticket.hash, request.hasPrefix(ticket.tag) else { throw ProbeStop.process_continuity }
 
     func verify(_ expected: String, location: Int, count: Int) throws -> Launcher<Mac.Item> {
@@ -52,6 +49,7 @@ func verifyAndEdit(_ mac: Mac, _ initial: Launcher<Mac.Item>, _ request: String,
               !CGEventSource.buttonState(.hidSystemState,button:.right),
               events.allSatisfy({ CGEventSource.secondsSinceLastEventType(.hidSystemState,eventType:$0) > 1 })
         else { throw ProbeStop.user_active }
+        guard try mac.processStamp(pid) == process else { throw ProbeStop.process_continuity }
         return ui
     }
 
