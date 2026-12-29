@@ -16,6 +16,50 @@ enum FocusRead<Item> {
     case focused(Item), cannotComplete, unavailable
 }
 
+// One trace per invocation. Only closed categories enter the failure report.
+final class LayoutTrace {
+    var info = LayoutInfo()
+    func begin() {
+        info = LayoutInfo(before: info.partial ? nil : info.after)
+    }
+    private func category(_ role: String) -> String {
+        switch role {
+        case kAXGroupRole: return "group"
+        case kAXUnknownRole: return "unknown"
+        case kAXStaticTextRole: return "staticText"
+        case kAXTextAreaRole,kAXTextFieldRole: return "editor"
+        case kAXButtonRole: return "button"
+        case kAXScrollAreaRole: return "scrollArea"
+        case kAXScrollBarRole: return "scrollBar"
+        case kAXValueIndicatorRole: return "indicator"
+        case kAXProgressIndicatorRole,kAXBusyIndicatorRole: return "progress"
+        default: return "other"
+        }
+    }
+    func count(_ role: String) { info.after[category(role),default:0] += 1 }
+    func reject(_ role: String, _ causes: [LayoutInfo.Cause]) {
+        info.role = category(role)
+        info.causes = causes.reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
+    }
+    func diagnostic(_ failure: Failure) -> LayoutInfo? {
+        guard info.before != nil || !info.after.isEmpty else { return nil }
+        if !info.causes.isEmpty { return info }
+        switch failure {
+        case .panel_changed,.system_panel_unknown,.system_panel_with_controls,.competing_window: info.causes = [.panel]
+        case .action_changed,.send_unavailable: info.causes = [.button]
+        case .scrollbar_changed: info.causes = [.scrollbar]
+        case .route_changed,.launcher_hierarchy: info.causes = [.route]
+        case .keyboard_focus: info.causes = [.focus]
+        case .target_changed,.layout_unstable: info.causes = [.target]
+        case .launcher_unreadable,.unreadable: info.causes = [.readFailure]
+        case .wrong_target,.launcher_unknown,.launcher_progress,.launcher_other_input,.launcher_scroll,.launcher_editor,
+             .launcher_windows,.launcher_layout,.launcher_group: info.causes = [.structure]
+        default: return nil
+        }
+        return info
+    }
+}
+
 protocol Controls: Desktop {
     func children(_ item: Item, _ name: String) -> [Item]?
     func editorEnabled(_ item: Item) -> Bool
@@ -191,6 +235,20 @@ struct Launcher<Item: Equatable>: Equatable {
         target == other.target && group == other.group && panel == other.panel && button == other.button &&
             hierarchy == other.hierarchy && route == other.route && bars == other.bars
     }
+
+    func matches(_ previous: Self, trace: LayoutTrace?, structureOnly: Bool = false) -> Bool {
+        if self == previous || (structureOnly && sameStructure(as:previous)) { return true }
+        var issues: [LayoutInfo.Cause] = []
+        if target != previous.target || group != previous.group { issues.append(.target) }
+        if panel != previous.panel { issues.append(.panel) }
+        if button != previous.button { issues.append(.button) }
+        if bars != previous.bars { issues.append(.scrollbar) }
+        if route != previous.route { issues.append(.route) }
+        if hierarchy != previous.hierarchy { issues.append(.references) }
+        if sendEnabled != previous.sendEnabled { issues.append(.readiness) }
+        trace?.info.causes = issues
+        return false
+    }
 }
 
 private func noInputRoutes<D: Controls>(_ d: D, _ item: D.Item) -> Bool {
@@ -203,11 +261,32 @@ private func noInputRoutes<D: Controls>(_ d: D, _ item: D.Item) -> Bool {
             .allSatisfy { absent.contains(d.fact(item,$0)) }
 }
 
-private func nonInteractive<D: Controls>(_ d: D, _ item: D.Item) -> Bool {
+private func nonInteractive<D: Controls>(_ d: D, _ item: D.Item, _ role: String, _ trace: LayoutTrace?) -> Bool {
     let inactive: [AXFact] = [.unsupported,.flag(false)]
-    return d.leaf(item) && d.actions(item) == [] && noInputRoutes(d,item) &&
-        inactive.contains(d.fact(item,kAXEnabledAttribute)) &&
-        inactive.contains(d.settableFact(item,kAXValueAttribute))
+    var problems: [LayoutInfo.Cause] = []
+    if !d.leaf(item) { problems.append(.childrenOrUnreadable) }
+    if let actions = d.actions(item) {
+        if !actions.isEmpty { problems.append(.action) }
+    } else { problems.append(.readFailure) }
+    let enabled = d.fact(item,kAXEnabledAttribute)
+    if enabled == .failed { problems.append(.readFailure) }
+    else if !inactive.contains(enabled) { problems.append(enabled == .flag(true) ? .enabled : .enabledUnknown) }
+    let focused = d.fact(item,kAXFocusedAttribute)
+    if focused == .failed { problems.append(.readFailure) }
+    else if !inactive.contains(focused) { problems.append(focused == .flag(true) ? .focus : .focusUnknown) }
+    for key in [kAXFocusedAttribute,kAXValueAttribute,kAXSelectedTextAttribute,kAXSelectedTextRangeAttribute,kAXSelectedTextRangesAttribute] {
+        let state = d.settableFact(item,key)
+        if state == .flag(true) { problems.append(key == kAXFocusedAttribute ? .focusable : .editable) }
+        else if !inactive.contains(state) { problems.append(.readFailure) }
+    }
+    for key in [kAXDefaultButtonAttribute,kAXCancelButtonAttribute,kAXFocusedUIElementAttribute] {
+        let state = d.fact(item,key)
+        if state != .unsupported && state != .noValue {
+            problems.append(state == .present ? .linkedControl : .readFailure)
+        }
+    }
+    if !problems.isEmpty { trace?.reject(role,problems) }
+    return problems.isEmpty
 }
 
 // Only the observed non-input wrapper is eligible. Never perform its AXRaise action.
@@ -269,10 +348,10 @@ func verifyKeyboard<D: Controls>(_ d: D, _ ui: Launcher<D.Item>) throws {
 // Called once before any mutation. Only the first system-wide read can be
 // inconclusive due to AX messaging. Every later observation must be an exact hit.
 func initialLauncher<D: Controls>(_ d: D, process: ProcessStamp, requireKeyboard: Bool,
-                                  filled: Bool = false, waiting: Bool = false,
+                                  filled: Bool = false, waiting: Bool = false, trace: LayoutTrace? = nil,
                                   now: () -> Double = { ProcessInfo.processInfo.systemUptime },
                                   pause: () -> Void = { Thread.sleep(forTimeInterval:0.05) }) throws -> Launcher<D.Item> {
-    let ui = try inspectLauncher(d,pid:process.pid,filled:filled,waiting:waiting)
+    let ui = try inspectLauncher(d,pid:process.pid,filled:filled,waiting:waiting,trace:trace)
     guard requireKeyboard || ui.panel != nil else { return ui }
     let deadline = now() + 0.75
     var hits = 0
@@ -280,7 +359,7 @@ func initialLauncher<D: Controls>(_ d: D, process: ProcessStamp, requireKeyboard
         if index > 0 {
             pause()
             guard now() <= deadline,
-                  try inspectLauncher(d,pid:process.pid,filled:filled,waiting:waiting) == ui
+                  try inspectLauncher(d,pid:process.pid,filled:filled,waiting:waiting,trace:trace).matches(ui,trace:trace)
             else { throw Failure.target_changed }
         }
         guard try d.processStamp(process.pid) == process else { throw Failure.process_changed }
@@ -303,15 +382,18 @@ func initialLauncher<D: Controls>(_ d: D, process: ProcessStamp, requireKeyboard
 }
 
 // All checks after the initial observation are single-shot, even for -25204.
-func launcher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, waiting: Bool = false) throws -> Launcher<D.Item> {
-    let ui = try inspectLauncher(d,pid:pid,filled:filled,waiting:waiting)
+func launcher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, waiting: Bool = false,
+                           trace: LayoutTrace? = nil) throws -> Launcher<D.Item> {
+    let ui = try inspectLauncher(d,pid:pid,filled:filled,waiting:waiting,trace:trace)
     if ui.panel != nil { try verifyKeyboard(d,ui) }
     return ui
 }
 
 // AXValue and AXPress address these objects directly, independent of keyboard focus.
 // Accept only the single known launcher hierarchy. No global search, activation or keystrokes.
-private func inspectLauncher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, waiting: Bool) throws -> Launcher<D.Item> {
+private func inspectLauncher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, waiting: Bool,
+                                         trace: LayoutTrace?) throws -> Launcher<D.Item> {
+    trace?.begin()
     guard d.trusted else { throw Failure.no_accessibility }
     guard try d.signedPID() == pid, d.visible(pid) else { throw Failure.target_changed }
     let app = d.application(pid)
@@ -334,6 +416,12 @@ private func inspectLauncher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, wait
     var passive: [(D.Item,String)] = []
     var bars: [Scrollbar<D.Item>] = []
     var seen = [w]
+    // Count the first role read for each child, without an extra AX traversal.
+    func countedRole(_ child: D.Item) throws -> String {
+        guard let role = d.text(child,kAXRoleAttribute) else { throw Failure.launcher_unreadable }
+        trace?.count(role)
+        return role
+    }
     func nodes(_ parent: D.Item) throws -> [D.Item] {
         guard let nodes = d.children(parent,kAXChildrenAttribute), nodes.count <= 16,
               nodes.allSatisfy({ d.owns(pid,$0) && d.element($0,kAXParentAttribute) == parent })
@@ -357,14 +445,14 @@ private func inspectLauncher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, wait
         guard depth <= 10 else { throw Failure.launcher_hierarchy }
         let children = try nodes(group)
         if children.isEmpty {
-            guard nonInteractive(d,group) else { throw Failure.launcher_hierarchy }
+            guard nonInteractive(d,group,kAXGroupRole,trace) else { throw Failure.launcher_hierarchy }
             passive.append((group,kAXGroupRole))
         }
         remaining -= children.count
         guard remaining >= 0 else { throw Failure.launcher_hierarchy }
         var result: [D.Item] = []
         for child in children {
-            if d.text(child,kAXRoleAttribute) == kAXGroupRole {
+            if try countedRole(child) == kAXGroupRole {
                 result += try controls(child, depth: depth + 1)
             } else {
                 result.append(child)
@@ -375,7 +463,7 @@ private func inspectLauncher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, wait
     var composers: [(D.Item,[D.Item])] = []
     var outside: [D.Item] = []
     for item in try nodes(w) {
-        guard d.text(item,kAXRoleAttribute) == kAXGroupRole else {
+        guard try countedRole(item) == kAXGroupRole else {
             outside.append(item)
             continue
         }
@@ -405,7 +493,7 @@ private func inspectLauncher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, wait
             var kinds: [String] = []
             var partActions = [actions]
             for part in parts {
-                let role = d.text(part,kAXRoleAttribute)
+                let role = try countedRole(part)
                 let arrows = [kAXIncrementArrowSubrole,kAXDecrementArrowSubrole,
                               kAXIncrementPageSubrole,kAXDecrementPageSubrole]
                 guard d.leaf(part), d.element(part,kAXWindowAttribute) == w,
@@ -428,11 +516,12 @@ private func inspectLauncher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, wait
     }
     // A second editor, action, progress indicator or unknown container elsewhere
     // in the same window invalidates even an otherwise exact composer match.
+    trace?.info.partial = false
     for item in outside {
         let role = d.text(item,kAXRoleAttribute)
         switch role {
         case kAXStaticTextRole,kAXUnknownRole:
-            guard nonInteractive(d,item), let role else { throw Failure.launcher_hierarchy }
+            guard let role, nonInteractive(d,item,role,trace) else { throw Failure.launcher_hierarchy }
             passive.append((item,role))
         case kAXProgressIndicatorRole, kAXBusyIndicatorRole: throw Failure.launcher_progress
         case kAXTextAreaRole, kAXTextFieldRole: throw Failure.launcher_other_input
@@ -452,7 +541,7 @@ private func inspectLauncher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, wait
         switch role {
         case kAXScrollAreaRole: continue
         case kAXStaticTextRole,kAXUnknownRole:
-            guard nonInteractive(d,item), let role else { throw Failure.launcher_unknown }
+            guard let role, nonInteractive(d,item,role,trace) else { throw Failure.launcher_unknown }
             passive.append((item,role))
         case kAXLayoutAreaRole, kAXLayoutItemRole: throw Failure.launcher_layout
         case kAXProgressIndicatorRole, kAXBusyIndicatorRole: throw Failure.launcher_progress
@@ -466,7 +555,8 @@ private func inspectLauncher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, wait
             if label == "Stop Skydive" { continue } // Launcher close control, never pressed.
             guard action == nil else { throw Failure.send_unavailable }
             if filled && label == "Send" {
-                sendEnabled = d.flag(item,kAXEnabledAttribute) == true
+                guard let enabled = d.flag(item,kAXEnabledAttribute) else { throw Failure.send_unavailable }
+                sendEnabled = enabled
                 guard sendEnabled || waiting else { throw Failure.send_unavailable }
             } else {
                 guard (!filled || waiting) && label == "Speak to Skydive" else { throw Failure.send_unavailable }
@@ -493,10 +583,14 @@ private func inspectLauncher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, wait
     return ui
 }
 
-func validateField<D: Controls>(_ d: D, _ ui: Launcher<D.Item>, _ expected: String) throws {
+func validateField<D: Controls>(_ d: D, _ ui: Launcher<D.Item>, _ expected: String,
+                                trace: LayoutTrace? = nil) throws {
     let field = ui.target.field
     guard let count = d.characterCount(field) else { throw Failure.unreadable }
     if expected.isEmpty && count != 0 { throw Failure.not_empty }
     guard count == expected.utf16.count, let value = d.text(field,kAXValueAttribute),
-          value.utf8.elementsEqual(expected.utf8) else { throw Failure.target_changed }
+          value.utf8.elementsEqual(expected.utf8) else {
+        trace?.info.causes = [.content]
+        throw Failure.target_changed
+    }
 }

@@ -29,6 +29,20 @@ enum Failure: String, Error {
     }
 }
 
+// No AX objects, free-form labels, field values or per-element identifiers.
+struct LayoutInfo: Encodable {
+    enum Cause: String, Encodable {
+        case target, panel, button, route, scrollbar, references, readiness, content, focus, database
+        case enabled, enabledUnknown, focusUnknown, focusable, editable, linkedControl
+        case action, childrenOrUnreadable, readFailure, structure
+    }
+    var before: [String:Int]?
+    var after: [String:Int] = [:]
+    var partial = true
+    var role: String?
+    var causes: [Cause] = []
+}
+
 struct Report: Encodable {
     let ok: Bool
     let code: String
@@ -43,6 +57,7 @@ struct Report: Encodable {
     var source: String?
     var pendingID: String?
     var blockers: [String]?
+    var layout: LayoutInfo?
 
     static func error(_ reason: Failure) -> Report {
         Report(ok: false, code: reason.rawValue)

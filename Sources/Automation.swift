@@ -12,13 +12,23 @@ struct Automation<D: Controls> {
         guard try desktop.processStamp(process.pid) == process else { throw Failure.process_changed }
     }
 
+    private func checkBaseline(_ ticket: Ticket, trace: LayoutTrace) throws {
+        do {
+            guard try store().baseline(excluding:ticket.id) == ticket.base else { throw Failure.target_changed }
+        } catch {
+            trace.info.causes = [.database]
+            throw error
+        }
+    }
+
     private func checkedReturn(_ ui: Launcher<D.Item>, request: String,
-                               process: ProcessStamp, ticket: Ticket) throws -> () -> Void {
+                               process: ProcessStamp, ticket: Ticket, trace: LayoutTrace) throws -> () -> Void {
         let post = try desktop.prepareReturn(ui,request:request,process:process)
-        guard try launcher(desktop,pid:process.pid,filled:false) == ui,
-              try store().baseline(excluding:ticket.id) == ticket.base else { throw Failure.target_changed }
+        guard try launcher(desktop,pid:process.pid,filled:false,trace:trace).matches(ui,trace:trace)
+        else { throw Failure.target_changed }
+        try checkBaseline(ticket,trace:trace)
         try verifyKeyboard(desktop,ui)
-        try validateField(desktop,ui,request)
+        try validateField(desktop,ui,request,trace:trace)
         try verify(process)
         let blockers = desktop.inputBlockers()
         guard blockers.isEmpty else { throw ReturnBlocked(reasons:blockers) }
@@ -26,30 +36,35 @@ struct Automation<D: Controls> {
     }
 
     private func validateObservation(_ ui: Launcher<D.Item>, request: String, process: ProcessStamp,
-                                     ticket: Ticket) throws {
+                                     ticket: Ticket, trace: LayoutTrace) throws {
         try verify(process)
-        guard desktop.flag(ui.target.field,kAXFocusedAttribute) == true else { throw Failure.target_changed }
+        guard desktop.flag(ui.target.field,kAXFocusedAttribute) == true else {
+            trace.info.causes = [.focus]
+            throw Failure.target_changed
+        }
         try verifyKeyboard(desktop,ui)
-        try validateField(desktop,ui,request)
+        try validateField(desktop,ui,request,trace:trace)
         let blockers = desktop.inputBlockers()
         guard blockers.isEmpty else { throw ReturnBlocked(reasons:blockers) }
-        guard try store().baseline(excluding:ticket.id) == ticket.base else { throw Failure.target_changed }
+        try checkBaseline(ticket,trace:trace)
     }
 
     // Called only after the sole write to a verified empty field. Never wait for
     // an unstable hierarchy to become acceptable: the next sample must match.
     private func afterInsert(_ initial: Launcher<D.Item>, request: String, process: ProcessStamp,
-                             ticket: Ticket, useReturn: Bool) throws -> Launcher<D.Item> {
+                             ticket: Ticket, useReturn: Bool, trace: LayoutTrace) throws -> Launcher<D.Item> {
         var first: Launcher<D.Item>?
         for _ in 0..<2 {
             desktop.settle()
-            let observed = try launcher(desktop,pid:process.pid,filled:!useReturn,waiting:!useReturn)
+            let observed = try launcher(desktop,pid:process.pid,filled:!useReturn,waiting:!useReturn,trace:trace)
             if let first {
-                guard first == observed else { throw Failure.layout_unstable }
+                let becameReady = !useReturn && !first.sendEnabled && observed.sendEnabled
+                guard observed.matches(first,trace:trace,structureOnly:becameReady)
+                else { throw Failure.layout_unstable }
             } else {
                 try observed.checkWriteBoundary(from:initial)
             }
-            try validateObservation(observed,request:request,process:process,ticket:ticket)
+            try validateObservation(observed,request:request,process:process,ticket:ticket,trace:trace)
             first = observed
         }
         guard let first else { throw Failure.layout_unstable }
@@ -57,13 +72,13 @@ struct Automation<D: Controls> {
     }
 
     private func waitForSend(_ initial: Launcher<D.Item>, request: String, process: ProcessStamp,
-                             ticket: Ticket, deadline: Double, samples: Int) throws -> Launcher<D.Item> {
+                             ticket: Ticket, deadline: Double, samples: Int, trace: LayoutTrace) throws -> Launcher<D.Item> {
         if initial.sendEnabled && now() <= deadline { return initial }
         for _ in 0..<samples {
             desktop.settle()
-            let ui = try launcher(desktop, pid: initial.target.pid, filled: true, waiting: true)
-            guard ui.sameStructure(as:initial) else { throw Failure.layout_unstable }
-            try validateObservation(ui,request:request,process:process,ticket:ticket)
+            let ui = try launcher(desktop, pid: initial.target.pid, filled: true, waiting: true,trace:trace)
+            guard ui.matches(initial,trace:trace,structureOnly:true) else { throw Failure.layout_unstable }
+            try validateObservation(ui,request:request,process:process,ticket:ticket,trace:trace)
             guard now() <= deadline else { break }
             if ui.sendEnabled { return ui }
         }
@@ -71,6 +86,7 @@ struct Automation<D: Controls> {
     }
 
     func handle(_ args: [String], read: () throws -> Data, lock: () throws -> Void) -> (Report, Int32) {
+        let trace = LayoutTrace()
         var id: String?
         // An inaccessible receipt is not evidence that an ID was never sent.
         var attempted: Bool?
@@ -154,42 +170,42 @@ struct Automation<D: Controls> {
 #if EDIT_PROBE
                 guard let probeTicket = prior, probeTicket.id == key, probeTicket.stage == .withheld, probeTicket.submission == nil,
                       args == ["run",key], let mac = desktop as? Mac else { throw Failure.unknown_id }
-                initial = try initialLauncher(desktop,process:process,requireKeyboard:true,filled:true,waiting:true)
+                initial = try initialLauncher(desktop,process:process,requireKeyboard:true,filled:true,waiting:true,trace:trace)
                 guard let original = initial as? Launcher<Mac.Item> else { throw Failure.wrong_target }
                 try verifyAndEdit(mac, original, request, probeTicket)
                 reference = initial
                 sendDeadline = now() + 3
                 remaining = 12
 #else
-                initial = try initialLauncher(desktop,process:process,requireKeyboard:useReturn)
+                initial = try initialLauncher(desktop,process:process,requireKeyboard:useReturn,trace:trace)
                 if existing {
                     guard let prior, prior.id == key, prior.submission == nil else { throw Failure.unknown_id }
-                    try validateField(desktop,initial,request)
+                    try validateField(desktop,initial,request,trace:trace)
                     reference = initial
                     sendDeadline = now() + 3
                     remaining = 12
                 } else {
-                    try validateField(desktop,initial,"")
+                    try validateField(desktop,initial,"",trace:trace)
                     try verify(process)
                     if useReturn {
-                        _ = try checkedReturn(initial,request:"",process:process,ticket:ticket)
+                        _ = try checkedReturn(initial,request:"",process:process,ticket:ticket,trace:trace)
                     } else if !desktop.focus(initial.target.field) { throw Failure.editor_disabled }
-                    guard try store().baseline(excluding:key) == base,
-                          try launcher(desktop,pid: pid,filled: false) == initial,
+                    try checkBaseline(ticket,trace:trace)
+                    guard try launcher(desktop,pid:pid,filled:false,trace:trace).matches(initial,trace:trace),
                           desktop.flag(initial.target.field,kAXFocusedAttribute) == true else { throw Failure.target_changed }
                     ticket.stage = .withheld
                     if prior == nil { try journal.save(ticket, reserve: false) }
-                    try validateField(desktop,initial,"")
+                    try validateField(desktop,initial,"",trace:trace)
                     try verify(process)
                     if useReturn {
-                        _ = try checkedReturn(initial,request:"",process:process,ticket:ticket)
+                        _ = try checkedReturn(initial,request:"",process:process,ticket:ticket,trace:trace)
                     } else {
-                        try validateObservation(initial,request:"",process:process,ticket:ticket)
+                        try validateObservation(initial,request:"",process:process,ticket:ticket,trace:trace)
                     }
                     guard desktop.insert(initial.target.field, request) else { throw Failure.write_uncertain }
                     sendDeadline = now() + 3
                     remaining = 10
-                    reference = try afterInsert(initial,request:request,process:process,ticket:ticket,useReturn:useReturn)
+                    reference = try afterInsert(initial,request:request,process:process,ticket:ticket,useReturn:useReturn,trace:trace)
                     if ticket.process == nil {
                         // Never attribute an existing legacy draft to the current process.
                         ticket.process = process
@@ -199,35 +215,35 @@ struct Automation<D: Controls> {
 #endif
                 let filled: Launcher<D.Item>
                 if useReturn {
-                    filled = try launcher(desktop,pid:pid,filled:false)
-                    guard filled == reference else { throw Failure.target_changed }
-                    try validateField(desktop,filled,request)
-                    _ = try checkedReturn(filled,request:request,process:process,ticket:ticket)
+                    filled = try launcher(desktop,pid:pid,filled:false,trace:trace)
+                    guard filled.matches(reference,trace:trace) else { throw Failure.target_changed }
+                    try validateField(desktop,filled,request,trace:trace)
+                    _ = try checkedReturn(filled,request:request,process:process,ticket:ticket,trace:trace)
                     if preflight { return report("return_ready",0) }
                 } else {
                     filled = try waitForSend(reference,request:request,process:process,ticket:ticket,
-                                             deadline:sendDeadline,samples:remaining)
+                                             deadline:sendDeadline,samples:remaining,trace:trace)
                 }
                 let action: () -> Bool
                 ticket.stage = .armed
                 ticket.transport = useReturn ? .returnKey : .button
                 try journal.save(ticket, reserve: true)
                 do {
-                    guard try store().baseline(excluding:key) == base,
-                          try launcher(desktop,pid: pid,filled: !useReturn) == filled,
-                          desktop.flag(filled.target.field,kAXFocusedAttribute) == true,
-                          try store().baseline(excluding:key) == base
+                    try checkBaseline(ticket,trace:trace)
+                    guard try launcher(desktop,pid:pid,filled:!useReturn,trace:trace).matches(filled,trace:trace),
+                          desktop.flag(filled.target.field,kAXFocusedAttribute) == true
                     else { throw Failure.target_changed }
-                    try validateField(desktop,filled,request)
+                    try checkBaseline(ticket,trace:trace)
+                    try validateField(desktop,filled,request,trace:trace)
 #if EDIT_PROBE
                     guard let final = filled as? Launcher<Mac.Item> else { throw Failure.target_changed }
                     try verifyAndEdit(mac,final,request,probeTicket,checkOnly:true)
 #endif
                     if useReturn {
-                        let post = try checkedReturn(filled,request:request,process:process,ticket:ticket)
+                        let post = try checkedReturn(filled,request:request,process:process,ticket:ticket,trace:trace)
                         action = { post(); return true }
                     } else {
-                        try validateObservation(filled,request:request,process:process,ticket:ticket)
+                        try validateObservation(filled,request:request,process:process,ticket:ticket,trace:trace)
                         action = { desktop.press(filled.button) }
                     }
                     try verify(process)
@@ -300,7 +316,9 @@ struct Automation<D: Controls> {
             if let stop = error as? ProbeStop { return report(stop.rawValue,5) }
 #endif
             let failure = error as? Failure ?? .ticket_error
-            return report(failure.rawValue,failure.exitCode)
+            var stopped = report(failure.rawValue,failure.exitCode)
+            stopped.0.layout = trace.diagnostic(failure)
+            return stopped
         }
     }
 }

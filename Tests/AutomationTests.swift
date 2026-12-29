@@ -397,9 +397,68 @@ func testAutomation() throws {
     try testContinuityAndState()
     try testAuxiliaryPanel()
     try testInitialFocus()
+    try testSendTransition()
     try testWriteBoundary()
     try testRelease()
     print("PASS: automatic submissions and rechecks with synthetic controls and SQLite")
+}
+
+private func testSendTransition() throws {
+    func transition(_ ui: Fake) {
+        ui.labels[7]?[kAXDescriptionAttribute] = ui.observations == 1 ? "Speak to Skydive" : "Send"
+    }
+    for disabled in [false,true] {
+        let f = try Fixture()
+        f.ui.afterWrite = { ui in
+            if disabled { ui.flags[7]?[kAXEnabledAttribute] = ui.observations == 2 }
+            else { transition(ui) }
+        }
+        let success = f.expect("run","result",1)
+        f.expect("run","duplicate_id",1)
+        f.expect("result","result",1)
+        precondition(success.layout == nil && f.ui.observations == 2 && f.ui.writes == 1 && f.ui.returns == 0)
+    }
+    let codes = ["layout_unstable","layout_unstable","layout_unstable","keyboard_focus","target_changed",
+                 "input_method","user_active","send_unavailable","send_unavailable","send_unavailable",
+                 "target_changed","layout_unstable","target_changed"]
+    for (index,code) in codes.enumerated() {
+        let f = try Fixture()
+        f.ui.afterWrite = { [unowned f] ui in
+            if index == 0 {
+                ui.flags[7]?[kAXEnabledAttribute] = ui.observations == 1
+                return
+            }
+            if index == 7 { ui.flags[7]?[kAXEnabledAttribute] = nil; return }
+            transition(ui)
+            guard ui.observations == 2 else { return }
+            switch index {
+            case 1:
+                ui.tree[3] = [4,12,8]; ui.labels[12] = ui.labels[7]
+                ui.links[12] = ui.links[7]; ui.flags[12] = ui.flags[7]
+            case 2: ui.installPanel()
+            case 3: ui.keyboard = 7
+            case 4: f.put("parallel",key:7)
+            case 5: ui.inputFailures = [.input_method]
+            case 6: ui.inputFailures = [.user_active]
+            case 9,10:
+                let next = ui.inspections + 2 // Final inspection, after the second observation.
+                ui.beforeInspection = { current in
+                    guard current.inspections == next else { return }
+                    if index == 9 { current.flags[7]?[kAXEnabledAttribute] = false }
+                    else { current.tree[3] = [7,4,8] }
+                }
+            case 11: ui.tree[3] = [7,4,8]
+            case 12: ui.labels[5]?[kAXValueAttribute] = "changed"
+            default: break
+            }
+        }
+        let stopped = f.expect("run",code,0,option:index == 8 ? "--return" : nil)
+        let causes: [Int:LayoutInfo.Cause] = [0:.readiness,1:.button,2:.panel,3:.focus,4:.database,
+                                             7:.button,8:.button,9:.button,10:.route,11:.route,12:.content]
+        if let expected = causes[index] { precondition(stopped.layout?.causes.contains(expected) == true) }
+        precondition(f.ui.returns == 0 && f.ui.writes == 1 && stopped.sendAttempted == false)
+    }
+    print("PASS: second observation Send transition, 2 single dispatches and \(codes.count) denials")
 }
 
 private func testWriteBoundary() throws {
@@ -432,6 +491,61 @@ private func testWriteBoundary() throws {
     }
     func speak(_ ui: Fake) { ui.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
     var allowed = 0, denied = 0
+    do {
+        let f = try fixture(legacy:true)
+        f.ui.installPanel()
+        f.ui.facts[91]?[kAXSubroleAttribute] = .hostingView
+        decoration(f.ui,10)
+        f.ui.afterWrite = { ui in speak(ui); decoration(ui,11) }
+        f.expect("run","result",0,option:"--return")
+        f.expect("run","duplicate_id",0,option:"--return")
+        f.expect("result","result",0)
+        let saved = try Journal(directory:f.journal).lookup(f.id)
+        precondition(f.ui.writes == 1 && f.ui.returns == 1 && saved?.process != nil)
+        allowed += 1
+    }
+    let cases: [(String,[LayoutInfo.Cause])] = [
+        ("launcher_unknown",[.enabled,.focusUnknown]), ("launcher_unknown",[.enabled]),
+        ("launcher_unknown",[.readFailure]), ("launcher_unknown",[.enabledUnknown]),
+        ("launcher_unknown",[.focusUnknown]), ("launcher_unknown",[.editable]),
+        ("launcher_unknown",[.childrenOrUnreadable]), ("launcher_unknown",[.linkedControl]),
+        ("route_changed",[.route]), ("wrong_target",[.structure]), ("launcher_unknown",[.action])
+    ]
+    for (index,expected) in cases.enumerated() {
+        let f = try fixture()
+        f.input = "DO-NOT-PRINT-input"
+        decoration(f.ui,790001)
+        f.ui.afterWrite = { ui in
+            let key = 790002
+            decoration(ui,key)
+            ui.labels[key]?[kAXDescriptionAttribute] = "DO-NOT-PRINT-label"
+            switch index {
+            case 0: ui.facts[key] = [kAXEnabledAttribute:.flag(true),kAXFocusedAttribute:.noValue]
+            case 1: ui.facts[key] = [kAXEnabledAttribute:.flag(true)]
+            case 2: ui.facts[key] = [kAXEnabledAttribute:.failed]
+            case 3: ui.facts[key] = [kAXEnabledAttribute:.present]
+            case 4: ui.facts[key] = [kAXFocusedAttribute:.noValue]
+            case 5: ui.setters[key] = [kAXValueAttribute:.flag(true)]
+            case 6: ui.tree[key] = [790003]
+            case 7: ui.facts[key] = [kAXDefaultButtonAttribute:.present]
+            case 8: ui.tree[3]?.append(790001)
+            case 9: ui.labels[key]?[kAXRoleAttribute] = "DO-NOT-PRINT-role"
+            default: ui.actionMap[key] = ["DO-NOT-PRINT-action"]
+            }
+        }
+        let report = f.expect("run",expected.0,0)
+        let layout = report.layout!
+        precondition(!layout.partial && layout.causes == expected.1 && layout.before?["unknown"] == 1)
+        if index == 9 { precondition(layout.after["other"] == 1) }
+        else if index == 8 { precondition(layout.after["unknown"] == 2) }
+        else { precondition(layout.role == "unknown" && layout.after["unknown"] == 1) }
+        let json = String(decoding:try JSONEncoder().encode(report),as:UTF8.self)
+        let anonymous = String(decoding:try JSONEncoder().encode(layout),as:UTF8.self)
+        precondition(!json.contains("DO-NOT-PRINT") && !json.contains("[Bridge") && !anonymous.contains(f.id))
+        precondition(!anonymous.contains("79000") && !anonymous.contains("Send") && !anonymous.contains("Instructions"))
+        precondition(f.ui.returns == 0 && f.ui.writes == 1)
+        denied += 1
+    }
     for legacy in [false,true] {
         for useReturn in [false,true] {
             for i in 0...4 {
@@ -512,7 +626,9 @@ private func testWriteBoundary() throws {
             default: ui.facts[11] = [kAXFocusedUIElementAttribute:.failed]
             }
         }
-        f.expect("run",code,0,option:"--return")
+        let report = f.expect("run",code,0,option:"--return")
+        if i == 0 { precondition(report.layout?.causes == [.references]) }
+        if i == 2 { precondition(report.layout?.partial == true && report.layout?.causes == [.action]) }
         let saved = try Journal(directory:f.journal).lookup(f.id)
         precondition(f.ui.returns == 0 && f.ui.writes == 1 && saved?.process == nil && saved?.stage == .withheld)
         denied += 1
