@@ -15,6 +15,16 @@ private final class Fixture {
     var onWait: (() -> Void)?
     var input = "Add 246 and 137. Return the answer prefixed by PICO-"
     var expectedAnswer = "PICO-383"
+    var frame: Data?
+
+    @discardableResult
+    func stageLegacy() throws -> String {
+        var old = Ticket(id:id,base:try Store(url).baseline(),stage:.withheld)
+        let request = try old.wrap(input)
+        try Journal(directory:journal).save(old,reserve:false)
+        frame = old.handoff(try ui.processStamp(42))
+        return request
+    }
 
     init() throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -57,7 +67,16 @@ private final class Fixture {
                            openJournal: { try Journal(directory: self.journal) })
         a.now = { self.time }
         a.pause = { self.time += 5; self.onWait?() }
-        let flags = (activate ? ["--activate"] : []) + (option.map { [$0] } ?? [])
+        var flags = (activate ? ["--activate"] : []) + (option.map { [$0] } ?? [])
+        var channel: Pipe?
+        if let frame, command == "run", option != "--return-existing" {
+            let pipe = Pipe()
+            channel = pipe
+            pipe.fileHandleForWriting.write(frame)
+            pipe.fileHandleForWriting.closeFile()
+            flags += ["--handoff-fd",String(pipe.fileHandleForReading.fileDescriptor)]
+        }
+        defer { withExtendedLifetime(channel) {} }
         let (report,rc) = a.handle([command] + flags + [key ?? id],read: {
             precondition(["run","send","return-check"].contains(command))
             return Data(self.input.utf8)
@@ -401,6 +420,7 @@ func testAutomation() throws {
     try testInitialFocus()
     try testSendTransition()
     try testActivation()
+    try testHandoff()
     try testObservedQuartet()
     try testWriteBoundary()
     try testRelease()
@@ -595,6 +615,69 @@ private func testActivation() throws {
     print("PASS: explicit activation ordering and ID, 12 malformed invocations, \(blocked) safety stops")
 }
 
+private func testHandoff() throws {
+    let opt = "--handoff-fd"
+    let codes = ["handoff_required","handoff_invalid","handoff_invalid","handoff_invalid",
+                 "process_changed","process_changed","process_changed","process_changed","handoff_invalid"]
+    for (i,code) in codes.enumerated() {
+        let f = try Fixture()
+        if i != 8 { try f.stageLegacy() }
+        switch i {
+        case 0: f.frame = nil
+        case 1: f.frame = Data()
+        case 2: f.frame?.removeLast()
+        case 3: f.frame?.append(0)
+        case 4: f.frame?[0] ^= 1
+        case 5:
+            var other = Ticket(id:UUID().uuidString,base:try Store(f.url).baseline())
+            other.hash = try Journal(directory:f.journal).lookup(f.id)!.hash
+            f.frame = other.handoff(try f.ui.processStamp(42))
+        case 6: f.ui.reportedPID = 43
+        case 7: f.ui.launched.addTimeInterval(1)
+        default: f.frame = Data(repeating:0,count:32)
+        }
+        let report = f.expect("run",code,0,option:"--return",activate:true)
+        let saved = try Journal(directory:f.journal).lookup(f.id)
+        precondition(saved?.process == nil && f.ui.activations == 0 && f.ui.writes == 0 && f.ui.returns == 0)
+        precondition(report.text == nil && f.ui.focusReads == 0)
+        f.expect("run",code,0)
+    }
+    do {
+        let f = try Fixture()
+        try f.stageLegacy()
+        let a = Automation(desktop:f.ui,store:{try Store(f.url)},openJournal:{try Journal(directory:f.journal)})
+        for flags in [[opt],[opt,"0"],[opt,"2"],[opt,"-1"],[opt,"+5"],[opt,"3",opt,"4"],
+                      [opt,"3","--return"],["--return-existing",opt,"3"]] {
+            let (_,rc) = a.handle(["run"] + flags + [f.id],read:{ fatalError() },lock:{ fatalError() })
+            precondition(rc == 2)
+        }
+        let pipe = Pipe()
+        defer { pipe.fileHandleForWriting.closeFile() }
+        // A complete frame without EOF must not authorize a write.
+        pipe.fileHandleForWriting.write(f.frame!)
+        let fd = String(pipe.fileHandleForReading.fileDescriptor)
+        let (r,rc) = a.handle(["run","--activate","--return",opt,fd,f.id],
+                              read:{ Data(f.input.utf8) },lock:{})
+        precondition(rc == 8 && r.code == "handoff_invalid" && f.ui.activations == 0 && f.ui.writes == 0)
+    }
+    for option in [nil,"--return"] {
+        for phase in [2,3] {
+            let f = try Fixture()
+            try f.stageLegacy()
+            if option != nil { f.ui.afterWrite = { $0.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" } }
+            var checks = 0
+            f.ui.onSystemAppCheck = { [unowned f] _ in
+                checks += 1
+                if checks == phase { f.sql("INSERT INTO pending VALUES('other')") }
+            }
+            let r = f.expect("run","busy",0,option:option,activate:true)
+            precondition(r.layout?.causes == [.database] && r.sendAttempted == false && checks == phase)
+            precondition(f.ui.returns == 0 && f.ui.writes == phase - 2)
+        }
+    }
+    print("PASS: legacy process handoff, framing, stalled EOF and 4 late DB conflicts")
+}
+
 private func testObservedQuartet() throws {
     func installLeaves(_ d: Fake, start: Int) {
         d.tree[10] = Array(start...start+3) + [15,3]
@@ -613,9 +696,7 @@ private func testObservedQuartet() throws {
     }
     func fixture() throws -> Fixture {
         let f = try Fixture()
-        var old = Ticket(id:f.id,base:try Store(f.url).baseline(),stage:.withheld)
-        _ = try old.wrap(f.input)
-        try Journal(directory:f.journal).save(old,reserve:false)
+        try f.stageLegacy()
         let d = f.ui
         d.installPanel()
         d.facts[91]?[kAXSubroleAttribute] = .hostingView
@@ -747,11 +828,7 @@ private func testObservedQuartet() throws {
 private func testWriteBoundary() throws {
     func fixture(legacy: Bool = false) throws -> Fixture {
         let f = try Fixture()
-        if legacy {
-            var old = Ticket(id:f.id,base:try Store(f.url).baseline(),stage:.withheld)
-            _ = try old.wrap(f.input)
-            try Journal(directory:f.journal).save(old,reserve:false)
-        }
+        if legacy { try f.stageLegacy() }
         return f
     }
     func decoration(_ ui: Fake, _ key: Int, _ role: String = kAXUnknownRole) {
@@ -1114,16 +1191,9 @@ private func testAuxiliaryPanel() throws {
 }
 
 private func testContinuityAndState() throws {
-    func legacyDraft(_ f: Fixture) throws -> String {
-        var legacy = Ticket(id:f.id,base:try Store(f.url).baseline())
-        legacy.stage = .withheld
-        let request = try legacy.wrap(f.input)
-        try Journal(directory:f.journal).save(legacy,reserve:false)
-        return request
-    }
     do {
         let f = try Fixture()
-        let request = try legacyDraft(f)
+        let request = try f.stageLegacy()
         f.ui.labels[5]?[kAXValueAttribute] = request
         f.ui.characters = request.utf16.count
         f.expect("return-check","process_changed",0)
@@ -1136,7 +1206,7 @@ private func testContinuityAndState() throws {
     }
     for useReturn in [false,true] {
         let f = try Fixture()
-        let request = try legacyDraft(f)
+        let request = try f.stageLegacy()
         if useReturn { f.ui.afterWrite = { $0.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" } }
         f.expect("run","result",useReturn ? 0 : 1,option:useReturn ? "--return" : nil)
         f.expect("result","result",useReturn ? 0 : 1)
@@ -1147,7 +1217,7 @@ private func testContinuityAndState() throws {
     for (i,code) in ["duplicate_id","duplicate_id","duplicate_id","write_uncertain",
                      "target_changed","process_changed","busy"].enumerated() {
         let f = try Fixture()
-        let request = try legacyDraft(f)
+        let request = try f.stageLegacy()
         switch i {
         case 0: f.input += " changed"
         case 1: f.put("other")

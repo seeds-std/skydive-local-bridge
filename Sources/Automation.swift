@@ -29,6 +29,17 @@ struct Automation<D: Controls> {
         guard blockers.isEmpty else { throw ReturnBlocked(reasons:blockers) }
     }
 
+    // Activation checks themselves can overlap another submission. Take a fresh
+    // DB snapshot afterwards, then verify the live recipient and content again.
+    private func activatedBoundary(_ ui: Launcher<D.Item>, _ text: String, process: ProcessStamp,
+                                   since: Double, ticket: Ticket, trace: LayoutTrace) throws {
+        try requireActivated(process,since:since)
+        try checkBaseline(ticket,trace:trace)
+        try verify(process)
+        try verifyKeyboard(desktop,ui)
+        try validateField(desktop,ui,text,trace:trace)
+    }
+
     private func checkBaseline(_ ticket: Ticket, trace: LayoutTrace) throws {
         do {
             guard try store().baseline(excluding:ticket.id) == ticket.base else { throw Failure.target_changed }
@@ -125,6 +136,14 @@ struct Automation<D: Controls> {
 
         do {
             var args = arguments
+            var handoff: Int32?
+            if let i = args.firstIndex(of:"--handoff-fd") {
+                guard i > 0, i == args.count - 3, args.first == "run" || args.first == "send",
+                      !args.contains("--return-existing"), let fd = Int32(args[i+1]),
+                      fd >= 3, String(fd) == args[i+1] else { throw Failure.usage }
+                handoff = fd
+                args.removeSubrange(i...i+1)
+            }
             let activate = args.contains("--activate")
             if activate {
 #if EDIT_PROBE
@@ -193,6 +212,15 @@ struct Automation<D: Controls> {
                 ticket = prior ?? Ticket(id: key, base: base, process: process)
                 let request = try ticket.wrap(input)
                 if let prior, prior.base != base || prior.hash != ticket.hash { throw Failure.duplicate_id }
+                if let prior, prior.process == nil {
+                    guard let handoff else { throw Failure.handoff_required }
+                    guard prior.transport == nil, prior.released == nil else { throw Failure.duplicate_id }
+                    try prior.verifyHandoff(handoff,process:process)
+                    try store().verifyUnreceived(prior)
+                } else if handoff != nil {
+                    // A missing or replaced legacy receipt must not start a fresh request.
+                    throw Failure.handoff_invalid
+                }
                 let activationStart = activate ? now() : nil
                 let initial: Launcher<D.Item>
                 let reference: Launcher<D.Item>
@@ -247,9 +275,7 @@ struct Automation<D: Controls> {
                         try validateObservation(initial,request:"",process:process,ticket:ticket,trace:trace)
                     }
                     if let since = activationStart {
-                        try requireActivated(process,since:since)
-                        try verifyKeyboard(desktop,initial)
-                        try validateField(desktop,initial,"",trace:trace)
+                        try activatedBoundary(initial,"",process:process,since:since,ticket:ticket,trace:trace)
                     }
                     guard desktop.insert(initial.target.field, request) else { throw Failure.write_uncertain }
                     sendDeadline = now() + 3
@@ -297,9 +323,7 @@ struct Automation<D: Controls> {
                     }
                     try verify(process)
                     if let since = activationStart {
-                        try requireActivated(process,since:since)
-                        try verifyKeyboard(desktop,filled)
-                        try validateField(desktop,filled,request,trace:trace)
+                        try activatedBoundary(filled,request,process:process,since:since,ticket:ticket,trace:trace)
                     }
                     if !useReturn { try verifySend(desktop,filled) }
                 } catch {

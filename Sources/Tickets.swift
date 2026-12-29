@@ -28,6 +28,40 @@ struct Ticket: Codable {
 
     static func tag(_ id: String) -> String { "[Bridge \(id)] " }
     var tag: String { Self.tag(id) }
+
+    // Comparison only. The consumer derives the identity independently from the signed app.
+    func handoff(_ stamp: ProcessStamp) -> Data {
+        let bits = stamp.launched.timeIntervalSinceReferenceDate.bitPattern
+        return digest("v1|\(id)|\(base.file)|\(base.high)|\(hash.base64EncodedString())|\(stamp.pid)|\(bits)")
+    }
+
+    // A separate inherited anonymous pipe. Require exactly one frame and EOF
+    // within one monotonic deadline, including when the writer stalls mid-frame.
+    func verifyHandoff(_ fd: Int32, process: ProcessStamp) throws {
+        var st = stat()
+        let flags = fcntl(fd,F_GETFL)
+        guard fd >= 3, fstat(fd,&st) == 0, st.st_mode & S_IFMT == S_IFIFO, st.st_nlink == 0,
+              flags >= 0, flags & O_ACCMODE == O_RDONLY,
+              fcntl(fd,F_SETFL,flags | O_NONBLOCK) == 0 else { throw Failure.handoff_invalid }
+        defer { _ = fcntl(fd,F_SETFL,flags) }
+        let end = ProcessInfo.processInfo.systemUptime + 0.5
+        var p = pollfd(fd:fd,events:Int16(POLLIN),revents:0)
+        var data = Data()
+        var buffer = [UInt8](repeating:0,count:33)
+        while true {
+            let remaining = end - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0, poll(&p,1,Int32(ceil(remaining * 1000))) == 1,
+                  p.revents & Int16(POLLERR | POLLNVAL) == 0 else { throw Failure.handoff_invalid }
+            let n = Darwin.read(fd,&buffer,33 - data.count)
+            guard n >= 0, data.count + n <= 32, ProcessInfo.processInfo.systemUptime <= end
+            else { throw Failure.handoff_invalid }
+            if n == 0 { break }
+            data.append(contentsOf:buffer.prefix(n))
+        }
+        guard data.count == 32 else { throw Failure.handoff_invalid }
+        guard data == handoff(process) else { throw Failure.process_changed }
+    }
+
     private var instruction: String {
         " After success, set the final task title to the short answer only, prefixed with \(start) and suffixed with \(end) (omit spaces around the answer). Do not repeat the task."
     }
