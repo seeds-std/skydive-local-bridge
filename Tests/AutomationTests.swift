@@ -325,7 +325,7 @@ func testAutomation() throws {
             default: ui.active = false
             }
         }
-        f.expect("run",["send_unavailable","send_unavailable","launcher_hierarchy","send_unavailable",
+        f.expect("run",["send_unavailable","launcher_hierarchy","launcher_hierarchy","send_unavailable",
                         "send_unavailable","target_changed","target_changed"][change],0)
     }
     do {
@@ -397,8 +397,147 @@ func testAutomation() throws {
     try testContinuityAndState()
     try testAuxiliaryPanel()
     try testInitialFocus()
+    try testWriteBoundary()
     try testRelease()
     print("PASS: automatic submissions and rechecks with synthetic controls and SQLite")
+}
+
+private func testWriteBoundary() throws {
+    func fixture(legacy: Bool = false) throws -> Fixture {
+        let f = try Fixture()
+        if legacy {
+            var old = Ticket(id:f.id,base:try Store(f.url).baseline(),stage:.withheld)
+            _ = try old.wrap(f.input)
+            try Journal(directory:f.journal).save(old,reserve:false)
+        }
+        return f
+    }
+    func decoration(_ ui: Fake, _ key: Int, _ role: String = kAXUnknownRole) {
+        ui.tree[3] = [4,7,8,key]
+        ui.tree[key] = []
+        ui.labels[key] = [kAXRoleAttribute:role]
+        ui.links[key] = [kAXParentAttribute:3]
+        ui.actionMap[key] = []
+    }
+    func scrollbar(_ ui: Fake, _ key: Int = 20) {
+        ui.tree[4] = [5,key]
+        ui.tree[key] = [key+1,key+2]
+        ui.labels[key] = [kAXRoleAttribute:kAXScrollBarRole,kAXOrientationAttribute:kAXVerticalOrientationValue]
+        ui.labels[key+1] = [kAXRoleAttribute:kAXValueIndicatorRole]
+        ui.labels[key+2] = [kAXRoleAttribute:kAXButtonRole,kAXSubroleAttribute:kAXIncrementArrowSubrole]
+        for i in key...key+2 { ui.links[i] = [kAXParentAttribute:i == key ? 4 : key,kAXWindowAttribute:2] }
+        ui.actionMap[key] = [kAXIncrementAction,kAXDecrementAction]
+        ui.actionMap[key+1] = []
+        ui.actionMap[key+2] = [kAXPressAction]
+    }
+    func speak(_ ui: Fake) { ui.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
+    var allowed = 0, denied = 0
+    for legacy in [false,true] {
+        for useReturn in [false,true] {
+            for i in 0...4 {
+                let f = try fixture(legacy:legacy)
+                let roles = [kAXUnknownRole,kAXStaticTextRole,kAXGroupRole]
+                if i < 3 { decoration(f.ui,10,roles[i]) }
+                if i == 4 { scrollbar(f.ui) }
+                f.ui.afterWrite = { ui in
+                    if useReturn { speak(ui) }
+                    if i < 3 { decoration(ui,11,roles[i]) }
+                    if i == 3 { scrollbar(ui) }
+                    if i == 4 { ui.tree[4] = [5] }
+                }
+                let option = useReturn ? "--return" : nil
+                let presses = useReturn ? 0 : 1
+                f.expect("run","result",presses,option:option)
+                f.expect("run","duplicate_id",presses,option:option)
+                f.expect("result","result",presses)
+                let saved = try Journal(directory:f.journal).lookup(f.id)
+                precondition(saved?.process != nil && f.ui.writes == 1 && f.ui.presses + f.ui.returns == 1)
+                allowed += 1
+            }
+        }
+    }
+    let errors = ["layout_unstable","launcher_unknown","launcher_hierarchy","launcher_unknown",
+                  "launcher_unknown","launcher_hierarchy","launcher_hierarchy","launcher_hierarchy",
+                  "route_changed","route_changed","action_changed","panel_changed",
+                  "target_changed","duplicate_id","keyboard_focus","keyboard_focus",
+                  "keyboard_focus","user_active","input_method","process_changed","launcher_progress",
+                  "launcher_other_input","launcher_unknown","route_changed","scrollbar_changed",
+                  "target_changed","target_changed","route_changed","launcher_hierarchy",
+                  "launcher_hierarchy","launcher_hierarchy","launcher_unknown"]
+    for (i,code) in errors.enumerated() {
+        let f = try fixture(legacy:true)
+        decoration(f.ui,10)
+        if i == 24 || i == 27 { scrollbar(f.ui) }
+        f.ui.afterWrite = { [unowned f] ui in
+            speak(ui)
+            decoration(ui,11)
+            switch i {
+            case 0: decoration(ui,11 + ui.observations)
+            case 1: ui.actionMap[11] = [kAXPressAction]
+            case 2: decoration(ui,11,kAXGroupRole); ui.actionMap[11] = [kAXPressAction]
+            case 3: ui.setters[11] = [kAXValueAttribute:.failed]
+            case 4: ui.setters[11] = [kAXFocusedAttribute:.flag(true)]
+            case 5: scrollbar(ui); ui.labels[21]?[kAXRoleAttribute] = kAXTextAreaRole
+            case 6: scrollbar(ui); ui.actionMap[20] = [kAXPressAction]
+            case 7: scrollbar(ui); ui.tree[22] = [11]
+            case 8:
+                ui.tree[3] = [30,7,8,11]; ui.tree[30] = [4]
+                ui.labels[30] = [kAXRoleAttribute:kAXGroupRole]
+                ui.links[30] = [kAXParentAttribute:3]; ui.links[4]?[kAXParentAttribute] = 30
+            case 9: decoration(ui,11,kAXStaticTextRole)
+            case 10:
+                ui.tree[3] = [4,12,8,11]; ui.labels[12] = ui.labels[7]; ui.links[12] = ui.links[7]
+            case 11: ui.installPanel()
+            case 12: ui.labels[5]?[kAXValueAttribute] = "changed"
+            case 13: f.put(Ticket.tag(f.id) + "manual")
+            case 14: ui.keyboard = 11
+            case 15: ui.links[1]?[kAXFocusedUIElementAttribute] = 11
+            case 16: ui.front = false
+            case 17: ui.inputFailures = [.user_active]
+            case 18: ui.inputFailures = [.input_method]
+            case 19: ui.launched.addTimeInterval(1)
+            case 20: decoration(ui,11,kAXProgressIndicatorRole)
+            case 21: decoration(ui,11,kAXTextFieldRole)
+            case 22: ui.actionMap[11] = nil
+            case 23: ui.tree[3] = [7,4,8,11]
+            case 24: scrollbar(ui,30)
+            case 25:
+                ui.tree[4] = [12]; ui.labels[12] = ui.labels[5]; ui.links[12] = ui.links[5]
+                ui.flags[12] = ui.flags[5]
+            case 26: f.put("parallel",key:7)
+            case 27: ui.tree[4] = [20,5]
+            case 28: scrollbar(ui); ui.labels[20]?[kAXOrientationAttribute] = nil
+            case 29: decoration(ui,11,kAXGroupRole); ui.facts[11] = [kAXDefaultButtonAttribute:.present]
+            case 30: scrollbar(ui); ui.setters[21] = [kAXSelectedTextAttribute:.flag(true)]
+            default: ui.facts[11] = [kAXFocusedUIElementAttribute:.failed]
+            }
+        }
+        f.expect("run",code,0,option:"--return")
+        let saved = try Journal(directory:f.journal).lookup(f.id)
+        precondition(f.ui.returns == 0 && f.ui.writes == 1 && saved?.process == nil && saved?.stage == .withheld)
+        denied += 1
+    }
+    for phase in [3,4] {
+        let f = try fixture()
+        decoration(f.ui,10)
+        f.ui.afterWrite = { ui in speak(ui); decoration(ui,11) }
+        f.ui.returnGuard = { [unowned f] check in if check == phase { decoration(f.ui,12) } }
+        f.expect("run","target_changed",0,option:"--return")
+        f.expect("result","withheld",0)
+        precondition(f.ui.writes == 1 && f.ui.returns == 0)
+        denied += 1
+    }
+    do {
+        let f = try fixture()
+        decoration(f.ui,10)
+        f.ui.afterWrite = { ui in speak(ui); decoration(ui,11) }
+        f.expect("run","send_unavailable",0)
+        f.ui.returnGuard = { [unowned f] _ in decoration(f.ui,12) }
+        f.expect("run","target_changed",0,option:"--return-existing")
+        precondition(f.ui.writes == 1 && f.ui.returns == 0)
+        denied += 1
+    }
+    print("PASS: write boundary \(allowed) single dispatches, \(denied) denials")
 }
 
 private func testInitialFocus() throws {

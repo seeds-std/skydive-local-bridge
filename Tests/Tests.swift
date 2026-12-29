@@ -7,6 +7,7 @@ final class Fake: Controls {
     var trusted = true
     var processFailure: Failure?
     var active = true
+    var front = true
     var foreign: Int?
     var settable = true
     var characters: Int? = 0
@@ -42,7 +43,12 @@ final class Fake: Controls {
         if !focusSequence.isEmpty { return focusSequence.removeFirst() }
         return keyboard.map(FocusRead.focused) ?? .unavailable
     }
-    func actions(_ item: Int) -> [String]? { actionMap[item] }
+    func actions(_ item: Int) -> [String]? {
+        if let a = actionMap[item] { return a }
+        if labels[item]?[kAXRoleAttribute] == kAXGroupRole && links[item]?[kAXWindowAttribute] == nil { return [] }
+        if decorative && labels[item]?[kAXRoleAttribute] == kAXUnknownRole { return [] }
+        return nil
+    }
     func fact(_ item: Int, _ name: String) -> AXFact { facts[item]?[name] ?? .unsupported }
     func settableFact(_ item: Int, _ name: String) -> AXFact { setters[item]?[name] ?? .unsupported }
     func installPanel(window: Int = 90, group: Int = 91) {
@@ -86,7 +92,7 @@ final class Fake: Controls {
     func children(_ item: Int, _ name: String) -> [Int]? { tree[item] }
     func visible(_ pid: pid_t) -> Bool { active }
     var decorative = false
-    func inert(_ item: Int) -> Bool { decorative }
+    func leaf(_ item: Int) -> Bool { tree[item]?.isEmpty ?? true }
     func editorEnabled(_ item: Int) -> Bool { flag(item,kAXEnabledAttribute) == true }
     var observations = 0
     func settle() { observations += 1; afterWrite?(self) }
@@ -104,7 +110,7 @@ final class Fake: Controls {
         if let failure = processFailure { throw failure }
         return 42
     }
-    func frontmost(_ pid: pid_t) -> Bool { active }
+    func frontmost(_ pid: pid_t) -> Bool { active && front }
     func application(_ pid: pid_t) -> Int { 1 }
     func owns(_ pid: pid_t, _ item: Int) -> Bool { pid == 42 && foreign != item }
     func element(_ item: Int, _ name: String) -> Int? { links[item]?[name] }

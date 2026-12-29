@@ -25,16 +25,45 @@ struct Automation<D: Controls> {
         return post
     }
 
-    private func waitForSend(_ initial: Launcher<D.Item>, request: String, process: ProcessStamp) throws -> Launcher<D.Item> {
-        let deadline = now() + 3
-        for _ in 0..<12 {
+    private func validateObservation(_ ui: Launcher<D.Item>, request: String, process: ProcessStamp,
+                                     ticket: Ticket) throws {
+        try verify(process)
+        guard desktop.flag(ui.target.field,kAXFocusedAttribute) == true else { throw Failure.target_changed }
+        try verifyKeyboard(desktop,ui)
+        try validateField(desktop,ui,request)
+        let blockers = desktop.inputBlockers()
+        guard blockers.isEmpty else { throw ReturnBlocked(reasons:blockers) }
+        guard try store().baseline(excluding:ticket.id) == ticket.base else { throw Failure.target_changed }
+    }
+
+    // Called only after the sole write to a verified empty field. Never wait for
+    // an unstable hierarchy to become acceptable: the next sample must match.
+    private func afterInsert(_ initial: Launcher<D.Item>, request: String, process: ProcessStamp,
+                             ticket: Ticket, useReturn: Bool) throws -> Launcher<D.Item> {
+        var first: Launcher<D.Item>?
+        for _ in 0..<2 {
+            desktop.settle()
+            let observed = try launcher(desktop,pid:process.pid,filled:!useReturn,waiting:!useReturn)
+            if let first {
+                guard first == observed else { throw Failure.layout_unstable }
+            } else {
+                try observed.checkWriteBoundary(from:initial)
+            }
+            try validateObservation(observed,request:request,process:process,ticket:ticket)
+            first = observed
+        }
+        guard let first else { throw Failure.layout_unstable }
+        return first
+    }
+
+    private func waitForSend(_ initial: Launcher<D.Item>, request: String, process: ProcessStamp,
+                             ticket: Ticket, deadline: Double, samples: Int) throws -> Launcher<D.Item> {
+        if initial.sendEnabled && now() <= deadline { return initial }
+        for _ in 0..<samples {
             desktop.settle()
             let ui = try launcher(desktop, pid: initial.target.pid, filled: true, waiting: true)
-            try verify(process)
-            guard ui.target == initial.target, ui.group == initial.group, ui.panel == initial.panel,
-                  ui.hierarchy == initial.hierarchy,
-                  desktop.flag(ui.target.field,kAXFocusedAttribute) == true else { throw Failure.target_changed }
-            try validateField(desktop,ui,request)
+            guard ui.sameStructure(as:initial) else { throw Failure.layout_unstable }
+            try validateObservation(ui,request:request,process:process,ticket:ticket)
             guard now() <= deadline else { break }
             if ui.sendEnabled { return ui }
         }
@@ -119,17 +148,26 @@ struct Automation<D: Controls> {
                 let request = try ticket.wrap(input)
                 if let prior, prior.base != base || prior.hash != ticket.hash { throw Failure.duplicate_id }
                 let initial: Launcher<D.Item>
+                let reference: Launcher<D.Item>
+                let sendDeadline: Double
+                let remaining: Int
 #if EDIT_PROBE
                 guard let probeTicket = prior, probeTicket.id == key, probeTicket.stage == .withheld, probeTicket.submission == nil,
                       args == ["run",key], let mac = desktop as? Mac else { throw Failure.unknown_id }
                 initial = try initialLauncher(desktop,process:process,requireKeyboard:true,filled:true,waiting:true)
                 guard let original = initial as? Launcher<Mac.Item> else { throw Failure.wrong_target }
                 try verifyAndEdit(mac, original, request, probeTicket)
+                reference = initial
+                sendDeadline = now() + 3
+                remaining = 12
 #else
                 initial = try initialLauncher(desktop,process:process,requireKeyboard:useReturn)
                 if existing {
                     guard let prior, prior.id == key, prior.submission == nil else { throw Failure.unknown_id }
                     try validateField(desktop,initial,request)
+                    reference = initial
+                    sendDeadline = now() + 3
+                    remaining = 12
                 } else {
                     try validateField(desktop,initial,"")
                     try verify(process)
@@ -145,19 +183,15 @@ struct Automation<D: Controls> {
                     try verify(process)
                     if useReturn {
                         _ = try checkedReturn(initial,request:"",process:process,ticket:ticket)
+                    } else {
+                        try validateObservation(initial,request:"",process:process,ticket:ticket)
                     }
                     guard desktop.insert(initial.target.field, request) else { throw Failure.write_uncertain }
-                    if useReturn { desktop.settle() }
+                    sendDeadline = now() + 3
+                    remaining = 10
+                    reference = try afterInsert(initial,request:request,process:process,ticket:ticket,useReturn:useReturn)
                     if ticket.process == nil {
-                        // Only a newly written, read-back draft can acquire a stamp.
-                        // Leave the legacy receipt unchanged on any uncertainty.
-                        let fresh = try launcher(desktop,pid:pid,filled:true,waiting:true)
-                        guard fresh.target == initial.target, fresh.group == initial.group, fresh.panel == initial.panel,
-                              fresh.hierarchy == initial.hierarchy,
-                              desktop.flag(fresh.target.field,kAXFocusedAttribute) == true,
-                              try store().baseline(excluding:key) == base else { throw Failure.target_changed }
-                        try validateField(desktop,fresh,request)
-                        try verify(process)
+                        // Never attribute an existing legacy draft to the current process.
                         ticket.process = process
                         try journal.save(ticket,reserve:false)
                     }
@@ -166,12 +200,13 @@ struct Automation<D: Controls> {
                 let filled: Launcher<D.Item>
                 if useReturn {
                     filled = try launcher(desktop,pid:pid,filled:false)
-                    guard filled == initial else { throw Failure.target_changed }
+                    guard filled == reference else { throw Failure.target_changed }
                     try validateField(desktop,filled,request)
                     _ = try checkedReturn(filled,request:request,process:process,ticket:ticket)
                     if preflight { return report("return_ready",0) }
                 } else {
-                    filled = try waitForSend(initial,request: request,process:process)
+                    filled = try waitForSend(reference,request:request,process:process,ticket:ticket,
+                                             deadline:sendDeadline,samples:remaining)
                 }
                 let action: () -> Bool
                 ticket.stage = .armed
@@ -192,6 +227,7 @@ struct Automation<D: Controls> {
                         let post = try checkedReturn(filled,request:request,process:process,ticket:ticket)
                         action = { post(); return true }
                     } else {
+                        try validateObservation(filled,request:request,process:process,ticket:ticket)
                         action = { desktop.press(filled.button) }
                     }
                     try verify(process)

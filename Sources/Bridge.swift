@@ -13,6 +13,7 @@ enum Failure: String, Error {
     case keyboard_focus, input_method, user_active, caret_not_at_end, competing_window, process_changed
     case other_dialog, modal_window, unknown_window, other_controls
     case empty_system_panel, system_panel_with_controls, system_panel_unknown
+    case panel_changed, action_changed, route_changed, scrollbar_changed, layout_unstable
 
     var exitCode: Int32 {
         switch self {

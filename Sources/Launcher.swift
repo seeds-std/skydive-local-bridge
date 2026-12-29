@@ -19,7 +19,7 @@ enum FocusRead<Item> {
 protocol Controls: Desktop {
     func children(_ item: Item, _ name: String) -> [Item]?
     func editorEnabled(_ item: Item) -> Bool
-    func inert(_ item: Item) -> Bool
+    func leaf(_ item: Item) -> Bool
     func focus(_ field: Item) -> Bool
     func insert(_ field: Item, _ value: String) -> Bool
     func visible(_ pid: pid_t) -> Bool
@@ -103,10 +103,7 @@ extension Mac: Controls {
         return setValue(field,value)
     }
 
-    func inert(_ item: Item) -> Bool {
-        var actions: CFArray?
-        guard AXUIElementCopyActionNames(item, &actions) == .success,
-              let actions, CFArrayGetCount(actions) == 0, !writable(item) else { return false }
+    func leaf(_ item: Item) -> Bool {
         var count = 0
         let status = AXUIElementGetAttributeValueCount(item,kAXChildrenAttribute as CFString,&count)
         return status == .attributeUnsupported || (status == .success && count == 0)
@@ -148,6 +145,19 @@ struct AuxiliaryPanel<Item: Equatable>: Equatable {
     let groupSubrole: AXFact
 }
 
+// A snapshot must not query old AX objects after the application redraws.
+enum LayoutSlot<Item: Equatable>: Equatable {
+    case fixed(Item), passive(String), scrollbar(Item)
+}
+
+struct Scrollbar<Item: Equatable>: Equatable {
+    let item: Item
+    let orientation: String
+    let parts: [Item]
+    let kinds: [String]
+    let actions: [[String]]
+}
+
 struct Launcher<Item: Equatable>: Equatable {
     let target: Target<Item>
     let group: Item
@@ -155,6 +165,49 @@ struct Launcher<Item: Equatable>: Equatable {
     let sendEnabled: Bool
     let panel: AuxiliaryPanel<Item>?
     let hierarchy: [[Item]]
+    let route: [[LayoutSlot<Item>]]
+    let bars: [Scrollbar<Item>]
+
+    // Only the first observation after our own write may cross this boundary.
+    func checkWriteBoundary(from prior: Self) throws {
+        guard target == prior.target, group == prior.group else { throw Failure.target_changed }
+        guard panel == prior.panel else { throw Failure.panel_changed }
+        guard button == prior.button else { throw Failure.action_changed }
+        // Existing scrollbars cannot be replaced or reordered. Allow only addition or removal.
+        let (small,large) = bars.count < prior.bars.count ? (bars,prior.bars) : (prior.bars,bars)
+        guard large.filter({ small.contains($0) }) == small else { throw Failure.scrollbar_changed }
+        func common(_ snapshot: Self) -> [[LayoutSlot<Item>]] {
+            snapshot.route.map { row in
+                row.filter { slot in
+                    if case .scrollbar(let item) = slot { return small.contains { $0.item == item } }
+                    return true
+                }
+            }
+        }
+        guard common(self) == common(prior) else { throw Failure.route_changed }
+    }
+
+    func sameStructure(as other: Self) -> Bool {
+        target == other.target && group == other.group && panel == other.panel && button == other.button &&
+            hierarchy == other.hierarchy && route == other.route && bars == other.bars
+    }
+}
+
+private func noInputRoutes<D: Controls>(_ d: D, _ item: D.Item) -> Bool {
+    let inactive: [AXFact] = [.unsupported,.flag(false)]
+    let absent: [AXFact] = [.unsupported,.noValue]
+    return inactive.contains(d.fact(item,kAXFocusedAttribute)) &&
+        [kAXFocusedAttribute,kAXSelectedTextAttribute,kAXSelectedTextRangeAttribute,kAXSelectedTextRangesAttribute]
+            .allSatisfy { inactive.contains(d.settableFact(item,$0)) } &&
+        [kAXDefaultButtonAttribute,kAXCancelButtonAttribute,kAXFocusedUIElementAttribute]
+            .allSatisfy { absent.contains(d.fact(item,$0)) }
+}
+
+private func nonInteractive<D: Controls>(_ d: D, _ item: D.Item) -> Bool {
+    let inactive: [AXFact] = [.unsupported,.flag(false)]
+    return d.leaf(item) && d.actions(item) == [] && noInputRoutes(d,item) &&
+        inactive.contains(d.fact(item,kAXEnabledAttribute)) &&
+        inactive.contains(d.settableFact(item,kAXValueAttribute))
 }
 
 // Only the observed non-input wrapper is eligible. Never perform its AXRaise action.
@@ -278,10 +331,17 @@ private func inspectLauncher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, wait
           d.flag(w,kAXMinimizedAttribute) != true else { throw Failure.launcher_title }
 
     var hierarchy: [[D.Item]] = []
+    var passive: [(D.Item,String)] = []
+    var bars: [Scrollbar<D.Item>] = []
+    var seen = [w]
     func nodes(_ parent: D.Item) throws -> [D.Item] {
         guard let nodes = d.children(parent,kAXChildrenAttribute), nodes.count <= 16,
               nodes.allSatisfy({ d.owns(pid,$0) && d.element($0,kAXParentAttribute) == parent })
         else { throw Failure.launcher_hierarchy }
+        for child in nodes {
+            guard !seen.contains(child) else { throw Failure.launcher_hierarchy }
+            seen.append(child)
+        }
         hierarchy.append([parent] + nodes)
         return nodes
     }
@@ -296,6 +356,10 @@ private func inspectLauncher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, wait
     func controls(_ group: D.Item, depth: Int = 0) throws -> [D.Item] {
         guard depth <= 10 else { throw Failure.launcher_hierarchy }
         let children = try nodes(group)
+        if children.isEmpty {
+            guard nonInteractive(d,group) else { throw Failure.launcher_hierarchy }
+            passive.append((group,kAXGroupRole))
+        }
         remaining -= children.count
         guard remaining >= 0 else { throw Failure.launcher_hierarchy }
         var result: [D.Item] = []
@@ -328,14 +392,36 @@ private func inspectLauncher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, wait
     let field = try one(scrollContents,kAXTextAreaRole, .launcher_editor)
     for item in scrollContents where item != field {
         if d.text(item,kAXRoleAttribute) == kAXScrollBarRole {
-            for part in try nodes(item) {
+            guard d.element(item,kAXParentAttribute) == scroll,
+                  d.element(item,kAXWindowAttribute) == w,
+                  let axis = d.text(item,kAXOrientationAttribute),
+                  [kAXVerticalOrientationValue,kAXHorizontalOrientationValue].contains(axis),
+                  !bars.contains(where: { $0.orientation == axis }),
+                  let actions = d.actions(item),
+                  actions.allSatisfy({ [kAXIncrementAction,kAXDecrementAction].contains($0) }),
+                  noInputRoutes(d,item)
+            else { throw Failure.launcher_hierarchy }
+            let parts = try nodes(item)
+            var kinds: [String] = []
+            var partActions = [actions]
+            for part in parts {
                 let role = d.text(part,kAXRoleAttribute)
                 let arrows = [kAXIncrementArrowSubrole,kAXDecrementArrowSubrole,
                               kAXIncrementPageSubrole,kAXDecrementPageSubrole]
-                guard role == kAXValueIndicatorRole ||
-                      (role == kAXButtonRole && arrows.contains(d.text(part,kAXSubroleAttribute) ?? ""))
+                guard d.leaf(part), d.element(part,kAXWindowAttribute) == w,
+                      noInputRoutes(d,part),
+                      let a = d.actions(part)
                 else { throw Failure.launcher_hierarchy }
+                let kind: String
+                if role == kAXValueIndicatorRole && a.isEmpty { kind = kAXValueIndicatorRole }
+                else if role == kAXButtonRole, let arrow = d.text(part,kAXSubroleAttribute),
+                        arrows.contains(arrow), a == [kAXPressAction] { kind = arrow }
+                else { throw Failure.launcher_hierarchy }
+                guard !kinds.contains(kind) else { throw Failure.launcher_hierarchy }
+                kinds.append(kind)
+                partActions.append(a)
             }
+            bars.append(Scrollbar(item:item,orientation:axis,parts:parts,kinds:kinds,actions:partActions))
         } else {
             outside.append(item)
         }
@@ -343,9 +429,11 @@ private func inspectLauncher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, wait
     // A second editor, action, progress indicator or unknown container elsewhere
     // in the same window invalidates even an otherwise exact composer match.
     for item in outside {
-        switch d.text(item,kAXRoleAttribute) {
-        case kAXStaticTextRole: continue
-        case kAXUnknownRole where d.inert(item): continue
+        let role = d.text(item,kAXRoleAttribute)
+        switch role {
+        case kAXStaticTextRole,kAXUnknownRole:
+            guard nonInteractive(d,item), let role else { throw Failure.launcher_hierarchy }
+            passive.append((item,role))
         case kAXProgressIndicatorRole, kAXBusyIndicatorRole: throw Failure.launcher_progress
         case kAXTextAreaRole, kAXTextFieldRole: throw Failure.launcher_other_input
         default: throw Failure.launcher_hierarchy
@@ -360,10 +448,12 @@ private func inspectLauncher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, wait
     var action: D.Item?
     var sendEnabled = false
     for item in contents {
-        switch d.text(item,kAXRoleAttribute) {
-        case kAXScrollAreaRole, kAXStaticTextRole: continue
-        case kAXUnknownRole:
-            guard d.inert(item) else { throw Failure.launcher_unknown }
+        let role = d.text(item,kAXRoleAttribute)
+        switch role {
+        case kAXScrollAreaRole: continue
+        case kAXStaticTextRole,kAXUnknownRole:
+            guard nonInteractive(d,item), let role else { throw Failure.launcher_unknown }
+            passive.append((item,role))
         case kAXLayoutAreaRole, kAXLayoutItemRole: throw Failure.launcher_layout
         case kAXProgressIndicatorRole, kAXBusyIndicatorRole: throw Failure.launcher_progress
         case kAXTextAreaRole, kAXTextFieldRole: throw Failure.launcher_other_input
@@ -388,8 +478,18 @@ private func inspectLauncher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, wait
     guard let button = action else { throw Failure.send_unavailable }
     guard windows.count <= 2 else { throw Failure.competing_window }
     let panel = try windows.first(where: { $0 != w }).map { try auxiliary(d,app,pid,$0) }
+    // Preserve the ordered parent/child paths. Only verified leaf references are
+    // represented by role, and only validated scrollbar subtrees are compared separately.
+    let route: [[LayoutSlot<D.Item>]] = hierarchy.compactMap { row in
+        guard let first = row.first, !bars.contains(where: { $0.item == first }) else { return nil }
+        return row.map { item in
+            if bars.contains(where: { $0.item == item }) { return .scrollbar(item) }
+            if let match = passive.first(where: { $0.0 == item }) { return .passive(match.1) }
+            return .fixed(item)
+        }
+    }
     let ui = Launcher(target: Target(pid: pid,window: w,field: field), group: group,
-                      button: button, sendEnabled: sendEnabled,panel:panel,hierarchy:hierarchy)
+                      button: button, sendEnabled: sendEnabled,panel:panel,hierarchy:hierarchy,route:route,bars:bars)
     return ui
 }
 
