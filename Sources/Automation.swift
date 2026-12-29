@@ -1,3 +1,4 @@
+import ApplicationServices
 import Foundation
 
 struct Automation<D: Controls> {
@@ -42,21 +43,30 @@ struct Automation<D: Controls> {
                 try lock()
                 journal = try openJournal()
                 pending = journal.pending
-                guard journal.lookup(key) == nil else { throw Failure.duplicate_id }
+                // A stopped draft can only be staged again with the identical input,
+                // an empty editor and no matching DB record. Never repeat AXPress.
+                let prior = journal.lookup(key)
+                if let prior, prior.stage != .withheld || prior.task != nil { throw Failure.duplicate_id }
                 guard pending == nil else { throw Failure.other_request }
                 let base = try store().baseline(excluding: key)
-                ticket = Ticket(id: key, base: base)
+                ticket = prior ?? Ticket(id: key, base: base)
                 let request = try ticket.wrap(input)
+                if let prior, prior.base != base || prior.hash != ticket.hash { throw Failure.duplicate_id }
                 let empty = try launcher(desktop,pid: pid,filled: false)
                 try validateField(desktop,empty,"")
+                guard desktop.focus(empty.target.field) else { throw Failure.editor_disabled }
                 guard try store().baseline() == base,
-                      try launcher(desktop,pid: pid,filled: false) == empty else { throw Failure.target_changed }
+                      try launcher(desktop,pid: pid,filled: false) == empty,
+                      desktop.flag(empty.target.field,kAXFocusedAttribute) == true else { throw Failure.target_changed }
+                ticket.stage = .withheld
+                try journal.save(ticket, reserve: false)
                 try validateField(desktop,empty,"")
-                guard desktop.setValue(empty.target.field, request) else { throw Failure.write_uncertain }
+                guard desktop.insert(empty.target.field, request) else { throw Failure.write_uncertain }
                 desktop.settle()
                 let filled = try launcher(desktop,pid: pid,filled: true)
                 guard filled.target == empty.target, filled.group == empty.group else { throw Failure.target_changed }
                 try validateField(desktop,filled,request)
+                ticket.stage = .armed
                 try journal.save(ticket, reserve: true)
                 do {
                     guard try store().baseline() == base,
@@ -77,8 +87,7 @@ struct Automation<D: Controls> {
                 journal = try openJournal()
                 guard let saved = journal.lookup(key), saved.id == key else { throw Failure.unknown_id }
                 ticket = saved
-                if saved.stage == .withheld { return report("withheld",5) }
-                attempted = saved.stage == .attempted ? true : nil
+                attempted = saved.stage == .armed ? nil : saved.stage == .attempted
             }
 
             let deadline = now() + (mode == "send" ? 5 : 90)
@@ -103,6 +112,7 @@ struct Automation<D: Controls> {
                     if mode == "result" { return report("pending",9) }
                 } else {
                     if ticket.task != nil { throw Failure.store_changed }
+                    if ticket.stage == .withheld { return report("withheld",5) }
                     if mode == "result" { return report("unconfirmed",9) }
                 }
                 if now() >= deadline { return report("timeout",9) }

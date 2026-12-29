@@ -3,12 +3,57 @@ import ApplicationServices
 
 protocol Controls: Desktop {
     func children(_ item: Item, _ name: String) -> [Item]?
+    func editorEnabled(_ item: Item) -> Bool
+    func inert(_ item: Item) -> Bool
+    func focus(_ field: Item) -> Bool
+    func insert(_ field: Item, _ value: String) -> Bool
     func visible(_ pid: pid_t) -> Bool
     func press(_ button: Item) -> Bool
     func settle()
 }
 
 extension Mac: Controls {
+    func focus(_ field: Item) -> Bool {
+        if flag(field,kAXFocusedAttribute) == true { return true }
+        guard AXUIElementSetAttributeValue(field,kAXFocusedAttribute as CFString,kCFBooleanTrue) == .success
+        else { return false }
+        Thread.sleep(forTimeInterval: 0.15)
+        return flag(field,kAXFocusedAttribute) == true
+    }
+
+    func insert(_ field: Item, _ value: String) -> Bool {
+        var settable = DarwinBoolean(false)
+        let key = kAXSelectedTextAttribute as CFString
+        let status = AXUIElementIsAttributeSettable(field,key,&settable)
+        if status == .success && settable.boolValue {
+            return AXUIElementSetAttributeValue(field,key,value as CFString) == .success
+        }
+        guard status == .success || status == .attributeUnsupported else { return false }
+        return setValue(field,value)
+    }
+
+    func inert(_ item: Item) -> Bool {
+        var actions: CFArray?
+        guard AXUIElementCopyActionNames(item, &actions) == .success,
+              let actions, CFArrayGetCount(actions) == 0, !writable(item) else { return false }
+        var count = 0
+        let status = AXUIElementGetAttributeValueCount(item,kAXChildrenAttribute as CFString,&count)
+        return status == .attributeUnsupported || (status == .success && count == 0)
+    }
+
+    func editorEnabled(_ item: Item) -> Bool {
+        // Some NSTextView editors expose settable AXValue but no AXEnabled.
+        // An explicitly disabled editor or an AX transport failure is never acceptable.
+        var value: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(item, kAXEnabledAttribute as CFString, &value) {
+        case .attributeUnsupported: return writable(item)
+        case .success:
+            guard let value, CFGetTypeID(value) == CFBooleanGetTypeID() else { return false }
+            return value as? Bool == true
+        default: return false
+        }
+    }
+
     func children(_ item: Item, _ name: String) -> [Item]? {
         guard let values = attribute(item, name) as? [CFTypeRef], values.count <= 24,
               values.allSatisfy({ CFGetTypeID($0) == AXUIElementGetTypeID() }) else { return nil }
@@ -40,37 +85,75 @@ func launcher<D: Controls>(_ d: D, pid: pid_t, filled: Bool) throws -> Launcher<
     guard try d.signedPID() == pid, d.visible(pid) else { throw Failure.target_changed }
     let app = d.application(pid)
     guard d.owns(pid, app), let windows = d.children(app, kAXWindowsAttribute),
-          windows.count == 1, let w = windows.first, d.owns(pid,w),
-          d.text(w,kAXRoleAttribute) == kAXWindowRole,
-          d.text(w,kAXSubroleAttribute) == kAXSystemDialogSubrole,
-          d.text(w,kAXTitleAttribute) == "Skydive Launcher",
-          d.flag(w,kAXMinimizedAttribute) != true else { throw Failure.wrong_target }
+          !windows.isEmpty, windows.allSatisfy({ d.owns(pid,$0) }) else { throw Failure.launcher_windows }
+    let candidates = windows.filter {
+        d.text($0,kAXSubroleAttribute) == kAXSystemDialogSubrole &&
+        d.text($0,kAXTitleAttribute) == "Skydive Launcher"
+    }
+    guard candidates.count == 1, let w = candidates.first else { throw Failure.launcher_title }
+    if windows.count > 1 {
+        guard d.element(app,kAXFocusedWindowAttribute) == w else { throw Failure.launcher_windows }
+    }
+    guard d.text(w,kAXRoleAttribute) == kAXWindowRole,
+          d.text(w,kAXSubroleAttribute) == kAXSystemDialogSubrole else { throw Failure.launcher_role }
+    guard d.text(w,kAXTitleAttribute) == "Skydive Launcher",
+          d.flag(w,kAXMinimizedAttribute) != true else { throw Failure.launcher_title }
 
     func nodes(_ parent: D.Item) throws -> [D.Item] {
         guard let nodes = d.children(parent,kAXChildrenAttribute), nodes.count <= 16,
               nodes.allSatisfy({ d.owns(pid,$0) && d.element($0,kAXParentAttribute) == parent })
-        else { throw Failure.wrong_target }
+        else { throw Failure.launcher_hierarchy }
         return nodes
     }
-    func one(_ list: [D.Item], _ role: String) throws -> D.Item {
+    func one(_ list: [D.Item], _ role: String, _ failure: Failure) throws -> D.Item {
         let hits = list.filter { d.text($0,kAXRoleAttribute) == role }
-        guard hits.count == 1, let hit = hits.first else { throw Failure.wrong_target }
+        guard hits.count == 1, let hit = hits.first else { throw failure }
         return hit
     }
-    let group = try one(nodes(w), kAXGroupRole)
-    let contents = try nodes(group)
-    let scroll = try one(contents,kAXScrollAreaRole)
-    let field = try one(nodes(scroll),kAXTextAreaRole)
-    guard d.element(field,kAXWindowAttribute) == w,
-          d.text(field,kAXDescriptionAttribute) == "Instructions",
-          d.text(field,kAXPlaceholderValueAttribute) == "Control computer",
-          d.flag(field,kAXEnabledAttribute) == true, d.writable(field)
-    else { throw Failure.wrong_target }
+    // AX exposes nested layout groups that aren't separate visible controls.
+    // Follow groups only and reject duplicate editors or action buttons.
+    var remaining = 64
+    func controls(_ group: D.Item, depth: Int = 0) throws -> [D.Item] {
+        guard depth <= 10 else { throw Failure.launcher_hierarchy }
+        let children = try nodes(group)
+        remaining -= children.count
+        guard remaining >= 0 else { throw Failure.launcher_hierarchy }
+        var result: [D.Item] = []
+        for child in children {
+            if d.text(child,kAXRoleAttribute) == kAXGroupRole {
+                result += try controls(child, depth: depth + 1)
+            } else {
+                result.append(child)
+            }
+        }
+        return result
+    }
+    var composers: [(D.Item,[D.Item])] = []
+    for item in try nodes(w) where d.text(item,kAXRoleAttribute) == kAXGroupRole {
+        let items = try controls(item)
+        if items.contains(where: { d.text($0,kAXRoleAttribute) == kAXScrollAreaRole }) {
+            composers.append((item,items))
+        }
+    }
+    guard composers.count == 1, let (group,contents) = composers.first else { throw Failure.launcher_group }
+    let scroll = try one(contents,kAXScrollAreaRole, .launcher_scroll)
+    let field = try one(controls(scroll),kAXTextAreaRole, .launcher_editor)
+    guard d.element(field,kAXWindowAttribute) == w else { throw Failure.editor_window }
+    guard d.text(field,kAXDescriptionAttribute) == "Instructions" else { throw Failure.editor_description }
+    guard d.text(field,kAXPlaceholderValueAttribute) == "Control computer" else { throw Failure.editor_placeholder }
+    guard d.editorEnabled(field) else { throw Failure.editor_disabled }
+    guard d.writable(field) else { throw Failure.not_writable }
 
     var action: D.Item?
     for item in contents {
         switch d.text(item,kAXRoleAttribute) {
         case kAXScrollAreaRole, kAXStaticTextRole: continue
+        case kAXUnknownRole:
+            guard d.inert(item) else { throw Failure.launcher_unknown }
+        case kAXLayoutAreaRole, kAXLayoutItemRole: throw Failure.launcher_layout
+        case kAXProgressIndicatorRole, kAXBusyIndicatorRole: throw Failure.launcher_progress
+        case kAXTextAreaRole, kAXTextFieldRole: throw Failure.launcher_other_input
+        case nil: throw Failure.launcher_unreadable
         case kAXButtonRole:
             let labels = [kAXTitleAttribute,kAXDescriptionAttribute].compactMap { d.text(item,$0) }
                 .filter { !$0.isEmpty }

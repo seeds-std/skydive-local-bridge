@@ -64,7 +64,7 @@ private final class Fixture {
         precondition(!report.retry && report.ok == (rc == 0))
         if code == "result" {
             precondition(report.text == "PICO-383" && report.completed == true && report.accepted == true
-                         && report.sendAttempted == true && report.source == "skydive_task_title")
+                         && report.sendAttempted == (presses == 1) && report.source == "skydive_task_title")
         } else {
             precondition(report.text == nil)
         }
@@ -141,17 +141,45 @@ func testAutomation() throws {
         f.ui.processFailure = .unverified_app
         f.expect("run","unverified_app",0)
         f.ui.processFailure = nil
+        f.ui.flags[5]?[kAXEnabledAttribute] = false
+        f.expect("run","editor_disabled",0)
+        f.ui.flags[5]?[kAXEnabledAttribute] = true
+        f.ui.settable = false
+        f.expect("run","not_writable",0)
+        f.ui.settable = true
         f.ui.characters = 1
         f.expect("run","not_empty",0)
         f.ui.characters = 0
         f.ui.tree[1] = [2,2]
-        f.expect("run","wrong_target",0)
+        f.expect("run","launcher_title",0)
+        f.ui.tree[1] = [2,9]
+        f.ui.links[1]?[kAXFocusedWindowAttribute] = 9
+        f.expect("run","launcher_windows",0)
         f.ui.tree[1] = [2]
         f.sql("INSERT INTO pending VALUES('busy')")
         f.expect("run","busy",0)
         f.sql("DELETE FROM pending; PRAGMA user_version=5")
         f.expect("run","unsupported_schema",0)
         precondition(f.ui.writes == 0)
+    }
+    do {
+        let f = try Fixture()
+        f.ui.tree[1] = [9,2]
+        f.ui.tree[2] = [10,3]
+        f.ui.tree[10] = []
+        f.ui.labels[10] = [kAXRoleAttribute:kAXGroupRole]
+        f.ui.links[10] = [kAXParentAttribute:2]
+        f.ui.tree[3] = [11]
+        f.ui.tree[11] = [4,7,8]
+        f.ui.labels[11] = [kAXRoleAttribute:kAXGroupRole]
+        f.ui.links[11] = [kAXParentAttribute:3]
+        for i in [4,7,8] { f.ui.links[i]?[kAXParentAttribute] = 11 }
+        f.ui.tree[11]?.append(12)
+        f.ui.labels[12] = [kAXRoleAttribute:kAXUnknownRole]
+        f.ui.links[12] = [kAXParentAttribute:11]
+        f.expect("run","launcher_unknown",0)
+        f.ui.decorative = true
+        f.expect("run","result",1)
     }
     for change in 0...6 {
         let f = try Fixture()
@@ -166,8 +194,31 @@ func testAutomation() throws {
             default: ui.active = false
             }
         }
-        f.expect("run",["send_unavailable","send_unavailable","wrong_target","send_unavailable",
+        f.expect("run",["send_unavailable","send_unavailable","launcher_hierarchy","send_unavailable",
                         "send_unavailable","target_changed","target_changed"][change],0)
+    }
+    do {
+        let f = try Fixture()
+        f.ui.afterWrite = { $0.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
+        f.expect("run","send_unavailable",0)
+        f.expect("result","withheld",0)
+        f.expect("run","not_empty",0)
+        precondition(f.ui.writes == 1)
+        // An exact draft submitted manually may produce a result, but never a CLI click.
+        f.put(f.ui.labels[5]![kAXValueAttribute]!)
+        f.expect("result","result",0)
+        f.expect("run","duplicate_id",0)
+    }
+    do {
+        let f = try Fixture()
+        f.ui.afterWrite = { $0.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
+        f.expect("run","send_unavailable",0)
+        let original = f.ui.labels[5]?[kAXValueAttribute]
+        f.ui.characters = 0
+        f.ui.labels[5]?[kAXValueAttribute] = ""
+        f.ui.afterWrite = nil
+        f.expect("run","result",1)
+        precondition(original == f.original)
     }
     do {
         let f = try Fixture()

@@ -37,7 +37,12 @@ final class Fake: Controls {
     }
     func children(_ item: Int, _ name: String) -> [Int]? { tree[item] }
     func visible(_ pid: pid_t) -> Bool { active }
+    var decorative = false
+    func inert(_ item: Int) -> Bool { decorative }
+    func editorEnabled(_ item: Int) -> Bool { flag(item,kAXEnabledAttribute) == true }
     func settle() { afterWrite?(self) }
+    func focus(_ field: Int) -> Bool { field == 5 }
+    func insert(_ field: Int, _ value: String) -> Bool { setValue(field,value) }
     func press(_ button: Int) -> Bool {
         precondition(button == 7 && presses == 0)
         presses += 1

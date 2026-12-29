@@ -83,7 +83,11 @@ final class Journal {
         var next = entries
         if reserve {
             guard next.pending == nil else { throw Failure.other_request }
-            guard next.tickets[ticket.id] == nil else { throw Failure.duplicate_id }
+            if let previous = next.tickets[ticket.id] {
+                guard previous.stage == .withheld, previous.task == nil,
+                      previous.hash == ticket.hash, previous.base == ticket.base
+                else { throw Failure.duplicate_id }
+            }
             next.pending = ticket.id
         } else if next.pending == ticket.id && (ticket.task != nil || ticket.stage == .withheld) {
             next.pending = nil
