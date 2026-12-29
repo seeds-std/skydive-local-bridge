@@ -257,6 +257,10 @@ struct Launcher<Item: Equatable>: Equatable {
             if before[row].count > 1, case .measuredEditor = before[row][0],
                case let .emptyStatic(item) = before[row][1] {
                 guard !hierarchy.contains(where: { $0.contains(item) }) else { throw Failure.route_changed }
+                for bar in bars {
+                    let added = [bar.item] + bar.parts
+                    guard !prior.hierarchy.joined().contains(where: added.contains) else { throw Failure.route_changed }
+                }
                 before[row].remove(at:1)
             }
         }
@@ -702,8 +706,13 @@ private func inspectLauncher<D: Controls>(_ d: D, pid: pid_t, filled: Bool, wait
         }
         let row = childrenOf(editor)
         let prefix = emptyStatic.map { [$0,scroll] } ?? [scroll]
+        // Keep the observed empty layout exact. Only an already validated bar
+        // can accompany the field when the extra leaf has disappeared.
+        let scrollChildren = childrenOf(scroll).filter { child in
+            emptyStatic != nil || !bars.contains { $0.item == child }
+        }
         if root[1] == group, emptyGroup(root[0]), emptyGroup(wrapper[0]),
-           wrapper == [wrapper[0],editor] + observed, row.starts(with:prefix), childrenOf(scroll) == [field],
+           wrapper == [wrapper[0],editor] + observed, row.starts(with:prefix), scrollChildren == [field],
            d.element(scroll,kAXWindowAttribute) == w,
            d.actions(button) == [kAXPressAction], d.actions(stop) == [kAXPressAction],
            [root[0],group,wrapper[0],editor].allSatisfy(verifiedGroup) {

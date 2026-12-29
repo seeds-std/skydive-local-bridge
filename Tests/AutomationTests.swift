@@ -678,6 +678,18 @@ private func testHandoff() throws {
     print("PASS: legacy process handoff, framing, stalled EOF and 4 late DB conflicts")
 }
 
+private func scrollbar(_ ui: Fake, _ key: Int = 20) {
+    ui.tree[4] = [5,key]
+    ui.tree[key] = [key+1,key+2]
+    ui.labels[key] = [kAXRoleAttribute:kAXScrollBarRole,kAXOrientationAttribute:kAXVerticalOrientationValue]
+    ui.labels[key+1] = [kAXRoleAttribute:kAXValueIndicatorRole]
+    ui.labels[key+2] = [kAXRoleAttribute:kAXButtonRole,kAXSubroleAttribute:kAXIncrementArrowSubrole]
+    for i in key...key+2 { ui.links[i] = [kAXParentAttribute:i == key ? 4 : key,kAXWindowAttribute:2] }
+    ui.actionMap[key] = [kAXIncrementAction,kAXDecrementAction]
+    ui.actionMap[key+1] = []
+    ui.actionMap[key+2] = [kAXPressAction]
+}
+
 private func testObservedQuartet() throws {
     func installLeaves(_ d: Fake, start: Int) {
         d.tree[10] = Array(start...start+3) + [15,3]
@@ -839,7 +851,54 @@ private func testObservedQuartet() throws {
         precondition(old?.process != nil && f.ui.writes == 1 && f.ui.returns == 0)
         refusals += 1
     }
-    print("PASS: measured empty layout and legacy handoff, 2 single dispatches and \(refusals) denials")
+    try rejectEmpty { scrollbar($0,40) }
+    for option in [nil,"--return"] {
+        let f = try emptyFixture()
+        f.ui.afterWrite = { ui in
+            ui.tree[3] = [4,7,8]
+            scrollbar(ui,40)
+            if option != nil { ui.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
+        }
+        let presses = option == nil ? 1 : 0
+        let first = f.expect("run","result",presses,option:option,activate:true)
+        let second = f.expect("result","result",presses)
+        f.expect("run","duplicate_id",presses,option:option,activate:true)
+        precondition(first.text == second.text && f.ui.writes == 1 && f.ui.returns + f.ui.presses == 1)
+        for (i,code) in ["layout_unstable","launcher_hierarchy","launcher_hierarchy","launcher_hierarchy",
+                         "launcher_hierarchy","route_changed","route_changed","layout_unstable"].enumerated() {
+            let bad = try emptyFixture()
+            bad.ui.afterWrite = { ui in
+                ui.tree[3] = [4,7,8]
+                if option != nil { ui.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
+                if i == 0 && ui.observations == 1 { return }
+                scrollbar(ui,40)
+                switch i {
+                case 1: ui.actionMap[40] = [kAXPressAction]
+                case 2: ui.links[40]?[kAXParentAttribute] = 3
+                case 3: ui.labels[41]?[kAXRoleAttribute] = kAXTextAreaRole
+                case 4: ui.actionMap[42] = nil
+                case 5:
+                    scrollbar(ui,16) // Reuse of the missing static text.
+                    ui.facts[16] = nil
+                case 6:
+                    // A regenerated empty group cannot migrate into a scrollbar.
+                    ui.tree[2] = [39,10]
+                    ui.tree[39] = []; ui.actionMap[39] = []
+                    ui.labels[39] = ui.labels[9]; ui.links[39] = ui.links[9]
+                    ui.facts[39] = ui.facts[9]; ui.setters[39] = ui.setters[9]
+                    ui.tree[40] = [9,42]; ui.labels[9] = ui.labels[41]
+                    ui.links[9] = ui.links[41]; ui.actionMap[9] = []
+                case 7: if ui.observations == 2 { scrollbar(ui,50) }
+                default: break
+                }
+            }
+            bad.expect("run",code,0,option:option,activate:true)
+            let old = try Journal(directory:bad.journal).lookup(bad.id)
+            precondition(old?.process == nil && bad.ui.writes == 1 && bad.ui.returns == 0)
+            refusals += 1
+        }
+    }
+    print("PASS: measured empty layout and legacy handoff, 4 single dispatches and \(refusals) denials")
     for scenario in 0..<6 {
         let useReturn = scenario % 2 == 1
         let activate = scenario >= 2
@@ -965,17 +1024,6 @@ private func testWriteBoundary() throws {
         ui.labels[key] = [kAXRoleAttribute:role]
         ui.links[key] = [kAXParentAttribute:3]
         ui.actionMap[key] = []
-    }
-    func scrollbar(_ ui: Fake, _ key: Int = 20) {
-        ui.tree[4] = [5,key]
-        ui.tree[key] = [key+1,key+2]
-        ui.labels[key] = [kAXRoleAttribute:kAXScrollBarRole,kAXOrientationAttribute:kAXVerticalOrientationValue]
-        ui.labels[key+1] = [kAXRoleAttribute:kAXValueIndicatorRole]
-        ui.labels[key+2] = [kAXRoleAttribute:kAXButtonRole,kAXSubroleAttribute:kAXIncrementArrowSubrole]
-        for i in key...key+2 { ui.links[i] = [kAXParentAttribute:i == key ? 4 : key,kAXWindowAttribute:2] }
-        ui.actionMap[key] = [kAXIncrementAction,kAXDecrementAction]
-        ui.actionMap[key+1] = []
-        ui.actionMap[key+2] = [kAXPressAction]
     }
     func speak(_ ui: Fake) { ui.labels[7]?[kAXDescriptionAttribute] = "Speak to Skydive" }
     var allowed = 0, denied = 0
